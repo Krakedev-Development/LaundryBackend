@@ -14,6 +14,7 @@ import {
 import type { Server, Socket } from 'socket.io';
 import type { OrderStatus, UserRole } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { DriverStatusService, type AppliedDriverStatus } from './driver-status.service';
 import {
   CUSTOMER_LIVE_TRACKING_STATUSES,
   liveTrackingLegFor,
@@ -238,11 +239,15 @@ export class TrackingGateway
   private readonly driverLastMoved = new Map<string, PersistedHistorySample>();
   private batchTimer: ReturnType<typeof setInterval> | null = null;
   private inactivityTimer: ReturnType<typeof setInterval> | null = null;
+  // Conexiones en vivo de cada chofer (por id de usuario): estar conectado cuenta como señal
+  // aunque el chofer esté quieto y no envíe GPS.
+  private readonly driverPresence = new Map<string, { connected: number; lastSeenAt: number }>();
 
   constructor(
     private readonly config: ConfigService,
     private readonly jwt: JwtService,
     private readonly prisma: PrismaService,
+    private readonly driverStatus: DriverStatusService,
   ) {}
 
   afterInit(): void {
@@ -256,6 +261,7 @@ export class TrackingGateway
     if (!this.inactivityTimer) {
       this.inactivityTimer = setInterval(() => {
         void this.broadcastDriverInactivityAlerts();
+        void this.runDriverStatusSweep();
       }, INACTIVITY_CHECK_INTERVAL_MS);
       this.inactivityTimer.unref();
     }
@@ -323,6 +329,7 @@ export class TrackingGateway
       // Sala propia del usuario: los avisos personales llegan a todas sus conexiones. Con el
       // adaptador de Redis (fase 5) funciona igual entre varias instancias.
       await client.join(userRoom(user.id));
+      if (user.role === 'DRIVER') this.markDriverPresence(user.id, 1);
 
       if (user.role === 'ADMIN' || user.role === 'SUPERVISOR') {
         void client.join('admins');
@@ -344,8 +351,65 @@ export class TrackingGateway
     }
   }
 
-  // Socket.IO saca al socket de sus salas al desconectarse; no queda estado propio que limpiar.
-  handleDisconnect(_client: AuthenticatedSocket): void {}
+  // Socket.IO saca al socket de sus salas al desconectarse; solo se lleva la presencia del chofer.
+  handleDisconnect(client: AuthenticatedSocket): void {
+    if (client.userRole === 'DRIVER' && client.userId) this.markDriverPresence(client.userId, -1);
+  }
+
+  private markDriverPresence(userId: string, delta: 1 | -1): void {
+    const current = this.driverPresence.get(userId) ?? { connected: 0, lastSeenAt: 0 };
+    this.driverPresence.set(userId, {
+      connected: Math.max(0, current.connected + delta),
+      lastSeenAt: Date.now(),
+    });
+  }
+
+  /** Última señal del chofer: conexión en vivo abierta, último GPS recibido o última ubicación guardada. */
+  private driverLastSignalMs(d: { id: string; userId: string; locationAt: Date | null }): number | null {
+    const presence = this.driverPresence.get(d.userId);
+    if (presence && presence.connected > 0) return Date.now();
+    const candidates = [
+      presence?.lastSeenAt,
+      this.driverLocations.get(d.id)?.timestamp,
+      d.locationAt?.getTime(),
+    ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    return candidates.length ? Math.max(...candidates) : null;
+  }
+
+  /** Revisión periódica del estado automático (servicio, horario y pausa por señal). */
+  async runDriverStatusSweep(now = new Date()): Promise<AppliedDriverStatus[]> {
+    try {
+      const changes = await this.driverStatus.sweep((d) => this.driverLastSignalMs(d), now);
+      this.publishDriverStatusChanges(changes);
+      return changes;
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Revisión de estado de choferes falló: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  /** Tras un cambio de pedido: el chofer entra o sale de En servicio al momento. */
+  async reconcileDriverStatusesForUsers(userIds: string[]): Promise<void> {
+    try {
+      this.publishDriverStatusChanges(await this.driverStatus.reconcileUsers(userIds));
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Recalcular estado de choferes falló: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /** Avisa al chofer (su app muestra el estado) y al mapa de flota. */
+  publishDriverStatusChanges(changes: AppliedDriverStatus[]): void {
+    for (const c of changes) {
+      this.invalidateDriverProfile(c.driverId);
+      if (c.status === 'OFFLINE') this.emitDriverOfflineToAdminMap(c.driverId, c.facilityId);
+      else void this.emitDriverProfileToAdminMap(c.driverId);
+      this.emitToUser(c.userId, 'driver:status:changed', { status: c.status, reason: c.reason });
+    }
+  }
 
   @SubscribeMessage('order:subscribe')
   async handleOrderSubscribe(

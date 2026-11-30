@@ -1684,6 +1684,8 @@ export class OrdersService {
       updatedAt: new Date().toISOString(),
     });
     this.orderEta?.syncTrackingForStatus(order.id, order.status);
+    // Iniciar recorrido pone al chofer En servicio; al cerrar el tramo vuelve a Disponible.
+    void this.trackingGateway?.reconcileDriverStatusesForUsers(driverUserIds);
   }
 
   private view(order: FullOrder) {

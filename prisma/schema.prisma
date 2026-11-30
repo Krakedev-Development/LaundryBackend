@@ -360,6 +360,9 @@ model Driver {
   facilityId String       @db.Uuid
   facility   Facility     @relation(fields: [facilityId], references: [id])
   status     DriverStatus @default(OFFLINE)
+  // Motivo de un estado puesto por el sistema: CONNECTION_LOST (pausa) u OUT_OF_HOURS (sede cerrada).
+  statusReason    String?
+  statusChangedAt DateTime?
   vehicle    String?
   plate      String?
   latitude   Decimal?     @db.Decimal(9, 6)

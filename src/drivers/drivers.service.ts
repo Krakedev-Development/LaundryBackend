@@ -9,12 +9,14 @@ import type { AuthUser } from '../common/decorators/auth.decorators';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
+import { DriverStatusService } from '../tracking/driver-status.service';
 import { haversineMeters } from '../tracking/driver-inactivity.util';
 import type {
   ListDriversQuery,
   LocationHistoryQuery,
   UpdateDriverDto,
   UpdateLocationDto,
+  DriverStatusValue,
 } from './dto/drivers.dto';
 
 // Un tramo cuenta como carga activa mientras no esté cerrado.
@@ -37,6 +39,7 @@ const NO_FACILITY = '00000000-0000-0000-0000-000000000000';
 export class DriversService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly driverStatus: DriverStatusService,
     @Optional() private readonly tracking?: TrackingGateway,
   ) {}
 
@@ -152,7 +155,9 @@ export class DriversService {
           facilityId: dto.facilityId,
           vehicle: dto.vehicle?.trim(),
           plate: dto.plate?.trim().toUpperCase(),
-          status: dto.status,
+          ...(dto.status
+            ? { status: dto.status, statusReason: null, statusChangedAt: new Date() }
+            : {}),
         },
         include: DRIVER_INCLUDE,
       });
@@ -170,6 +175,8 @@ export class DriversService {
     });
     // Sede, vehículo, placa o estado cambiaron: el mapa operativo vuelve a leerlos.
     this.tracking?.invalidateDriverProfile(id);
+    // Con un servicio en curso, conectarlo lo deja En servicio.
+    if (dto.status) await this.tracking?.reconcileDriverStatusesForUsers([updated.userId]);
     return updated;
   }
 
@@ -184,21 +191,17 @@ export class DriversService {
     const hasLng = dto.longitude !== undefined;
     if (hasLat !== hasLng)
       throw new BadRequestException('Envía latitud y longitud juntas.');
-    if (!hasLat && !dto.status)
-      throw new BadRequestException('Envía la ubicación, el estado o ambos.');
+    if (!hasLat)
+      throw new BadRequestException(
+        'Envía la ubicación. Para conectarte o desconectarte usa el cambio de estado.',
+      );
     const own = await this.ownProfile(user);
     const driver = await this.prisma.driver.update({
       where: { id: own.id },
-      data: {
-        ...(hasLat
-          ? { latitude: dto.latitude, longitude: dto.longitude, locationAt: new Date() }
-          : {}),
-        status: dto.status,
-      },
+      data: { latitude: dto.latitude, longitude: dto.longitude, locationAt: new Date() },
       include: DRIVER_INCLUDE,
     });
-    if (dto.status) this.tracking?.invalidateDriverProfile(driver.id);
-    if (hasLat && dto.latitude !== undefined && dto.longitude !== undefined) {
+    if (dto.latitude !== undefined && dto.longitude !== undefined) {
       void this.tracking?.recordDriverLocationFromHttp(
         driver.id,
         dto.latitude,
@@ -207,12 +210,15 @@ export class DriversService {
         dto.speed,
       );
     }
-    if (dto.status === 'OFFLINE') {
-      this.tracking?.emitDriverOfflineToAdminMap(driver.id, driver.facilityId);
-    } else if (dto.status && !hasLat) {
-      void this.tracking?.emitDriverProfileToAdminMap(driver.id);
-    }
     return this.view(driver);
+  }
+
+  // El chofer se conecta o se desconecta; el resto de estados los calcula el sistema.
+  async updateMyStatus(user: AuthUser, status: DriverStatusValue) {
+    await this.ownProfile(user);
+    const applied = await this.driverStatus.setManual(user.id, status);
+    if (applied) this.tracking?.publishDriverStatusChanges([applied]);
+    return this.view(await this.ownProfile(user));
   }
 
   // ---- Utilidades
@@ -245,6 +251,9 @@ export class DriversService {
       email: d.user.email,
       phone: d.user.phone,
       status: d.status,
+      // Motivo de un estado puesto por el sistema (CONNECTION_LOST u OUT_OF_HOURS) y desde cuándo.
+      statusReason: d.statusReason,
+      statusChangedAt: d.statusChangedAt ? d.statusChangedAt.toISOString() : null,
       vehicle: d.vehicle,
       plate: d.plate,
       facilityId: d.facilityId,

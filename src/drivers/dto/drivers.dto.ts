@@ -26,17 +26,29 @@ export class UpdateDriverDto {
   @IsOptional() @IsUUID() facilityId?: string;
   @IsOptional() @IsString() @MaxLength(80) vehicle?: string;
   @IsOptional() @IsString() @MaxLength(20) plate?: string;
-  @IsOptional() @IsIn(DRIVER_STATUSES) status?: DriverStatusValue;
+  // El personal puede conectar o desconectar al chofer; En servicio y En pausa los calcula el
+  // sistema.
+  @IsOptional()
+  @IsIn(['AVAILABLE', 'OFFLINE'], {
+    message: 'Solo puedes poner al chofer Disponible o Desconectado; los demás estados son automáticos.',
+  })
+  status?: DriverStatusValue;
 }
 
-// Ubicación real del dispositivo y/o estado. Sin coordenadas (p. ej. GPS desactivado) solo se
-// actualiza el estado: la última ubicación conocida no se marca como reciente.
+// Ubicación real del dispositivo. El estado ya no se cambia aquí (PUT /drivers/me/status): el
+// campo se acepta para no romper versiones anteriores de la app, pero se ignora.
 export class UpdateLocationDto {
   @IsOptional() @IsNumber() @IsLatitude() latitude?: number;
   @IsOptional() @IsNumber() @IsLongitude() longitude?: number;
   @IsOptional() @IsNumber() heading?: number;
   @IsOptional() @IsNumber() speed?: number;
   @IsOptional() @IsIn(DRIVER_STATUSES) status?: DriverStatusValue;
+}
+
+// Lo único que el chofer elige: conectarse (Disponible) o desconectarse. En servicio y En pausa
+// los calcula el sistema; se rechazan con un mensaje claro en el servicio.
+export class UpdateMyStatusDto {
+  @IsIn(DRIVER_STATUSES) status: DriverStatusValue;
 }
 
 export class LocationHistoryQuery {
