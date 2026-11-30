@@ -7,6 +7,7 @@ import type {
   OrderStatus,
   Prisma,
 } from '../generated/prisma/client';
+import { runAfterCommit } from '../prisma/after-commit';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   TrackingGateway,
@@ -255,7 +256,8 @@ export class NotificationsService {
       readAt: row.readAt ? row.readAt.toISOString() : null,
       createdAt: row.createdAt.toISOString(),
     };
-    this.trackingGateway?.emitNotification(userId, wire);
+    // Con la transacción revertida no queda notificación guardada: no se avisa nada.
+    runAfterCommit(() => this.trackingGateway?.emitNotification(userId, wire));
 
     const pushData: Record<string, unknown> = {
       ...(n.data ?? {}),
@@ -263,11 +265,13 @@ export class NotificationsService {
       category: row.category,
       ...(row.orderId ? { orderId: row.orderId } : {}),
     };
-    void this.push.sendToUsers([userId], {
-      title: n.title,
-      body: n.body,
-      data: pushData,
-      channelId: n.channelId ?? 'orders',
+    runAfterCommit(() => {
+      void this.push.sendToUsers([userId], {
+        title: n.title,
+        body: n.body,
+        data: pushData,
+        channelId: n.channelId ?? 'orders',
+      });
     });
   }
 }

@@ -4,6 +4,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { OrdersService } from '../orders/orders.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
+import { activeLegDriverUserIds } from './chat-recipients';
 
 @Injectable()
 export class ChatService {
@@ -23,13 +24,7 @@ export class ChatService {
       );
     }
 
-    const driverUserIds = Array.from(
-      new Set(
-        order.legs
-          .map((l) => l.driver?.userId)
-          .filter((uid): uid is string => typeof uid === 'string' && uid.length > 0),
-      ),
-    );
+    const driverUserIds = activeLegDriverUserIds(order.legs);
     const customerUserId = order.customer.userId;
 
     const message = await this.prisma.$transaction(async (tx) => {
