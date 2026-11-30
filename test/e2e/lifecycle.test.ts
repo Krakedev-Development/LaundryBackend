@@ -421,3 +421,79 @@ describe('pesaje solo para el servicio por peso y pago de la diferencia', () => 
     await post(w.supervisor, `/orders/${id}/confirm-payment`, { expectedVersion: await w.version(id) }).expect(409);
   });
 });
+
+describe('peso incluido de la membresía (bolsa por periodo)', () => {
+  it('cubre libras de la bolsa, el pesaje real ajusta lo usado y lo sobrante queda para otro pedido', async () => {
+    const c = await w.newClient('bolsa@test.local');
+    await w.credit(c.customerId, 100);
+    // Plan con 12 lb incluidas, sin descuento ni recogidas gratis para aislar el peso.
+    const plan = await t.prisma.membershipPlan.create({
+      data: {
+        name: 'Plan bolsa 12 lb', priceMonthly: 10, garmentDiscountPercent: 0,
+        weeklyPickups: 0, includedWeight: 12, weightUnit: 'LB', benefits: [],
+      },
+    });
+    await t.prisma.customer.update({
+      where: { id: c.customerId },
+      data: {
+        membershipPlanId: plan.id, membershipStatus: 'ACTIVE',
+        membershipStartedAt: new Date(Date.now() - 3_600_000),
+        membershipExpiresAt: new Date(Date.now() + 30 * 86_400_000),
+      },
+    });
+    const byWeight = { items: undefined, weightTierId: w.weightTierId };
+
+    // Pedido 1: 10 lb estimadas, todas cubiertas. Solo logística 5 + IVA 0.5.
+    const first = await w.order(c, byWeight);
+    let o1 = (await get(c.token, `/orders/${first}`).expect(200)).body;
+    assert.equal(o1.includedWeightLb, '10');
+    assert.equal(o1.itemsSubtotal, '0');
+    assert.equal(o1.total, '5.5');
+
+    // Pedido 2: quedan 2 lb; se cobran 8 lb x 1.5 = 12; base 17; total 18.7.
+    const second = await w.order(c, byWeight);
+    const o2 = (await get(c.token, `/orders/${second}`).expect(200)).body;
+    assert.equal(o2.includedWeightLb, '2');
+    assert.equal(o2.itemsSubtotal, '12');
+    assert.equal(o2.total, '18.7');
+
+    // El pedido 1 pesa 2000 g (4.41 lb): sigue cubierto y libera 5.59 lb de la bolsa.
+    await post(c.token, `/orders/${first}/pay`, { expectedVersion: 1 }).expect(201);
+    await t.prisma.order.update({ where: { id: first }, data: { status: 'WEIGHING' } });
+    await post(w.supervisor, `/orders/${first}/weight`, {
+      weightGrams: 2000, expectedVersion: await w.version(first),
+    }).expect(201);
+    o1 = (await get(c.token, `/orders/${first}`).expect(200)).body;
+    assert.equal(o1.includedWeightLb, '4.41');
+    await move(w.supervisor, first, 'PRICING_PENDING').expect(201);
+    const final = await post(w.supervisor, `/orders/${first}/pricing/resolve`, {
+      expectedVersion: await w.version(first),
+    }).expect(201);
+    assert.equal(final.body.total, '5.5');
+    assert.equal(final.body.includedWeightLb, '4.41');
+
+    // Pedido 3: usa las 5.59 lb liberadas; se cobran 4.41 lb -> 6.62; base 11.62; total 12.78.
+    const third = await w.order(c, byWeight);
+    const o3 = (await get(c.token, `/orders/${third}`).expect(200)).body;
+    assert.equal(o3.includedWeightLb, '5.59');
+    assert.equal(o3.total, '12.78');
+  });
+
+  it('un plan sin peso incluido no cubre nada', async () => {
+    const c = await w.newClient('sinbolsa@test.local');
+    const plan = await t.prisma.membershipPlan.create({
+      data: {
+        name: 'Plan sin bolsa', priceMonthly: 10, garmentDiscountPercent: 0,
+        weeklyPickups: 0, benefits: [],
+      },
+    });
+    await t.prisma.customer.update({
+      where: { id: c.customerId },
+      data: { membershipPlanId: plan.id, membershipStatus: 'ACTIVE', membershipStartedAt: new Date() },
+    });
+    const id = await w.order(c, { items: undefined, weightTierId: w.weightTierId });
+    const o = (await get(c.token, `/orders/${id}`).expect(200)).body;
+    assert.equal(o.includedWeightLb, null);
+    assert.equal(o.total, '22');
+  });
+});

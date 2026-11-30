@@ -277,12 +277,14 @@ describe('directorio de clientes y membresía', () => {
     const after = (await get(w.admin, '/customers').expect(200)).body;
     assert.ok(after.some((r: { id: string }) => r.id === pending.customerId));
 
-    // El supervisor ve el mismo directorio, pero no la cola ni los documentos de KYC.
-    const supervisorRows = (await get(w.supervisor, '/customers').expect(200)).body;
-    assert.deepEqual(
-      supervisorRows.map((r: { id: string }) => r.id).sort(),
-      after.map((r: { id: string }) => r.id).sort(),
-    );
+    // El supervisor ve solo los clientes de su sede (con pedidos en ella), y no la cola ni los
+    // documentos de KYC.
+    let supervisorIds = (await get(w.supervisor, '/customers').expect(200)).body.map((r: { id: string }) => r.id);
+    assert.ok(!supervisorIds.includes(approved.customerId), 'sin pedidos en la sede no aparece');
+    await w.order(approved);
+    supervisorIds = (await get(w.supervisor, '/customers').expect(200)).body.map((r: { id: string }) => r.id);
+    assert.ok(supervisorIds.includes(approved.customerId));
+    assert.ok(supervisorIds.every((id: string) => after.some((r: { id: string }) => r.id === id)));
     await get(w.supervisor, '/kyc').expect(403);
     await get(pending.token, '/customers').expect(403);
     await get(w.driverToken, '/customers').expect(403);
@@ -309,6 +311,10 @@ describe('directorio de clientes y membresía', () => {
 
     await t.http.put(`${api}/customers/me/membership`).set(bearer(c.token))
       .send({ planId: '00000000-0000-4000-8000-000000000000' }).expect(404);
+    // Sin saldo suficiente en la billetera no puede activar un plan pagado.
+    await t.http.put(`${api}/customers/me/membership`).set(bearer(c.token))
+      .send({ planId: plan.id }).expect(409);
+    await w.credit(c.customerId, 50);
     await t.http.put(`${api}/customers/me/membership`).set(bearer(c.token))
       .send({ planId: plan.id }).expect(200);
 
@@ -317,6 +323,7 @@ describe('directorio de clientes y membresía', () => {
       (r: { id: string }) => r.id === c.customerId,
     );
     assert.equal(after.membershipPlan.name, 'Plan de prueba');
+    assert.equal(after.walletBalance, 37.5);
 
     // Un cliente sin verificación aprobada no puede elegir plan.
     const pending = await w.newPendingClient('pendiente-plan@test.local');

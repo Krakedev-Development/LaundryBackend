@@ -16,6 +16,8 @@ import {
   type TimeSlot,
 } from '../generated/prisma/client';
 import { CustomersService } from '../customers/customers.service';
+import { coverWeight, remainingIncludedLb } from '../customers/included-weight';
+import { currentWeekStart, isMembershipActive } from '../customers/membership.util';
 import { pointInPolygon, type LatLng } from '../geo/geo.service';
 import { PolicyService } from '../policy/policy.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -59,15 +61,26 @@ const D = Prisma.Decimal;
 type Tx = Prisma.TransactionClient;
 
 const ORDER_INCLUDE = {
-  items: true,
-  extras: true,
+  items: {
+    include: {
+      garment: { select: { id: true, name: true, icon: true } },
+      service: { select: { id: true, name: true } },
+    },
+  },
+  extras: {
+    include: {
+      extra: { select: { id: true, name: true } },
+    },
+  },
   legs: { include: { slot: true, driver: { select: { userId: true } } }, orderBy: { kind: 'asc' } },
   events: { orderBy: { createdAt: 'asc' } },
   weightTier: { select: { id: true, name: true } },
+  facility: { select: { id: true, name: true, address: true } },
   customer: {
     select: {
       id: true,
       userId: true,
+      membershipPlan: { select: { id: true, name: true } },
       user: { select: { name: true, email: true, phone: true } },
     },
   },
@@ -194,16 +207,26 @@ export class OrdersService {
     const extras = dto.extraIds?.length
       ? await this.activeExtras(dto.extraIds)
       : [];
+    const now = new Date();
     const promotion = dto.promotionCode
-      ? await this.findPromotion(dto.promotionCode)
+      ? await this.findPromotion(dto.promotionCode, customer.id)
       : null;
-    const plan = customer.membershipPlanId
-      ? await this.prisma.membershipPlan.findUnique({ where: { id: customer.membershipPlanId } })
-      : null;
+    const plan =
+      isMembershipActive(customer, now) && customer.membershipPlanId
+        ? await this.prisma.membershipPlan.findUnique({ where: { id: customer.membershipPlanId } })
+        : null;
+    const activePlan = plan?.active ? plan : null;
 
     const perWeight = !hasItems;
     const tier = perWeight ? await this.activeWeightTier(dto.weightTierId!) : null;
     const pricePerPound = tier ? new D(tier.pricePerPound) : undefined;
+    // Peso incluido de la membresía: cubre libras con la bolsa del periodo y esas no se cobran.
+    const includedLb = tier
+      ? coverWeight(
+          new D(tier.estimatedWeightLb),
+          await remainingIncludedLb(this.prisma, customer.id, now),
+        )
+      : new D(0);
     const taxRate = new D(await this.policies.requireParam('taxRate', policy));
     const taxIncluded = await this.policies.requireParam('taxIncluded', policy);
     const pickupFee = new D(await this.policies.requireParam('pickupFee', policy));
@@ -212,23 +235,63 @@ export class OrdersService {
         ? new D(await this.policies.requireParam('deliveryFee', policy))
         : new D(0);
 
+    let freeLogisticsApplied = false;
+    const weekStart = currentWeekStart(policy.timezone, now);
+    if (activePlan) {
+      if (activePlan.weeklyPickups === null) {
+        freeLogisticsApplied = true;
+      } else if (activePlan.weeklyPickups > 0) {
+        const usedFree = await this.prisma.order.count({
+          where: {
+            customerId: customer.id,
+            freeLogisticsApplied: true,
+            status: { not: 'CANCELLED' },
+            createdAt: { gte: weekStart },
+          },
+        });
+        freeLogisticsApplied = usedFree < activePlan.weeklyPickups;
+      }
+    }
+
     const price = computePricing({
       items: lines,
-      weightLb: tier ? new D(tier.estimatedWeightLb) : undefined,
+      weightLb: tier ? new D(tier.estimatedWeightLb).sub(includedLb) : undefined,
       pricePerPound,
       extras: extras.map((e) => new D(e.price)),
-      membershipPercent: plan?.active ? new D(plan.garmentDiscountPercent) : new D(0),
+      membershipPercent: activePlan ? new D(activePlan.garmentDiscountPercent) : new D(0),
       promotion:
-        promotion && this.promotionApplies(promotion, new Date())
+        promotion && this.promotionApplies(promotion, now)
           ? { type: promotion.discountType, value: new D(promotion.discountValue) }
           : null,
-      logisticsFee: pickupFee.add(deliveryFee),
+      logisticsFee: freeLogisticsApplied ? new D(0) : pickupFee.add(deliveryFee),
       taxRate,
       taxIncluded,
     });
     if (promotion) {
-      if (!this.promotionApplies(promotion, new Date()))
+      if (!this.promotionApplies(promotion, now))
         throw new UnprocessableEntityException('La promoción no está vigente.');
+      if (promotion.firstOrderOnly) {
+        const prior = await this.prisma.order.count({
+          where: { customerId: customer.id, status: { not: 'CANCELLED' } },
+        });
+        if (prior > 0)
+          throw new UnprocessableEntityException(
+            'Esta promoción aplica únicamente para tu primera orden.',
+          );
+      }
+      if (promotion.maxUsesPerCustomer != null) {
+        const usedByCustomer = await this.prisma.order.count({
+          where: {
+            promotionId: promotion.id,
+            customerId: customer.id,
+            status: { not: 'CANCELLED' },
+          },
+        });
+        if (usedByCustomer >= promotion.maxUsesPerCustomer)
+          throw new UnprocessableEntityException(
+            'Ya alcanzaste el límite de usos para esta promoción.',
+          );
+      }
       if (promotion.minOrderAmount && price.merchandiseNet.add(price.discount).lt(promotion.minOrderAmount))
         throw new UnprocessableEntityException(
           `La promoción requiere un monto mínimo de ${promotion.minOrderAmount.toString()}.`,
@@ -242,14 +305,69 @@ export class OrdersService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
-        if (promotion?.maxUses) {
-          // Bloquea la promoción para que usos simultáneos no superen el máximo.
-          await tx.$queryRaw`SELECT id FROM "Promotion" WHERE id = ${promotion.id}::uuid FOR UPDATE`;
-          const used = await tx.order.count({
-            where: { promotionId: promotion.id, status: { not: 'CANCELLED' } },
+        const needsCustomerLock =
+          (freeLogisticsApplied && activePlan?.weeklyPickups != null && activePlan.weeklyPickups > 0) ||
+          Boolean(promotion && (promotion.maxUsesPerCustomer != null || promotion.firstOrderOnly)) ||
+          includedLb.gt(0);
+        if (needsCustomerLock) {
+          await this.wallet.lockCustomer(tx, customer.id);
+        }
+        if (freeLogisticsApplied && activePlan?.weeklyPickups != null && activePlan.weeklyPickups > 0) {
+          const usedInTx = await tx.order.count({
+            where: {
+              customerId: customer.id,
+              freeLogisticsApplied: true,
+              status: { not: 'CANCELLED' },
+              createdAt: { gte: weekStart },
+            },
           });
-          if (used >= promotion.maxUses)
-            throw new UnprocessableEntityException('La promoción alcanzó su máximo de usos.');
+          if (usedInTx >= activePlan.weeklyPickups) {
+            throw new ConflictException(
+              'Se agotaron tus envíos gratis semanales. Reintenta para recalcular.',
+            );
+          }
+        }
+        if (includedLb.gt(0)) {
+          // Otro pedido simultáneo pudo usar la misma bolsa: se revisa con el cliente bloqueado.
+          const available = await remainingIncludedLb(tx, customer.id, now);
+          if (available.lt(includedLb)) {
+            throw new ConflictException(
+              'Cambió el peso incluido disponible de tu membresía. Reintenta para recalcular.',
+            );
+          }
+        }
+        if (promotion) {
+          if (promotion.maxUses) {
+            // Bloquea la promoción para que usos simultáneos no superen el máximo.
+            await tx.$queryRaw`SELECT id FROM "Promotion" WHERE id = ${promotion.id}::uuid FOR UPDATE`;
+            const used = await tx.order.count({
+              where: { promotionId: promotion.id, status: { not: 'CANCELLED' } },
+            });
+            if (used >= promotion.maxUses)
+              throw new UnprocessableEntityException('La promoción alcanzó su máximo de usos.');
+          }
+          if (promotion.firstOrderOnly) {
+            const prior = await tx.order.count({
+              where: { customerId: customer.id, status: { not: 'CANCELLED' } },
+            });
+            if (prior > 0)
+              throw new UnprocessableEntityException(
+                'Esta promoción aplica únicamente para tu primera orden.',
+              );
+          }
+          if (promotion.maxUsesPerCustomer != null) {
+            const usedByCustomer = await tx.order.count({
+              where: {
+                promotionId: promotion.id,
+                customerId: customer.id,
+                status: { not: 'CANCELLED' },
+              },
+            });
+            if (usedByCustomer >= promotion.maxUsesPerCustomer)
+              throw new UnprocessableEntityException(
+                'Ya alcanzaste el límite de usos para esta promoción.',
+              );
+          }
         }
         const order = await tx.order.create({
           data: {
@@ -257,6 +375,7 @@ export class OrdersService {
             facilityId: facility.id,
             mode: dto.mode,
             status: 'PAYMENT_PENDING',
+            priority: Boolean(activePlan?.priorityService),
             notes: dto.notes?.trim(),
             pricingModel: perWeight ? 'PER_WEIGHT' : 'FIXED',
             pricingStatus: perWeight ? 'PENDING_WEIGHT' : 'CALCULATED',
@@ -264,12 +383,14 @@ export class OrdersService {
             paymentMethodKind: dto.paymentMethodKind,
             estimatedWeightLb: tier?.estimatedWeightLb ?? null,
             pricePerPound: pricePerPound ?? null,
+            includedWeightLb: includedLb.gt(0) ? includedLb : null,
             weightTierId: tier?.id ?? null,
             itemsSubtotal: price.itemsSubtotal,
             extrasTotal: price.extrasTotal,
             discount: price.discount,
             membershipDiscount: price.membershipDiscount,
             logisticsFee: price.logisticsFee,
+            freeLogisticsApplied,
             tax: price.tax,
             total: price.total,
             policyVersion: policy.version,
@@ -438,6 +559,22 @@ export class OrdersService {
         user,
         `Chofer asignado: ${driver.user.name}`,
       );
+      await this.notifications.notifyUser(tx, driver.userId, {
+        orderId: id,
+        category: 'ORDER_ASSIGNED',
+        title:
+          dto.leg === 'INBOUND'
+            ? 'Nueva recogida asignada'
+            : 'Nueva entrega asignada',
+        body: `Se te asignó el pedido #${order.number}.`,
+        data: {
+          type: 'ORDER_ASSIGNED',
+          orderId: id,
+          orderNumber: order.number,
+          leg: dto.leg,
+        },
+        channelId: 'assignments',
+      });
       await tx.auditLog.create({
         data: {
           actorId: user.id, actorRole: user.role, action: 'LEG_ASSIGNED',
@@ -1360,9 +1497,11 @@ export class OrdersService {
     return tier;
   }
 
-  private async findPromotion(code: string) {
-    const promo = await this.prisma.promotion.findUnique({ where: { code: code.toUpperCase() } });
-    if (!promo || !promo.active) throw new NotFoundException('La promoción no existe.');
+  private async findPromotion(code: string, customerId: string) {
+    const promo = await this.prisma.promotion.findUnique({ where: { code: code.trim().toUpperCase() } });
+    if (!promo || !promo.active || (promo.customerId && promo.customerId !== customerId)) {
+      throw new NotFoundException('La promoción no existe.');
+    }
     return promo;
   }
 
@@ -1550,6 +1689,7 @@ export class OrdersService {
   private view(order: FullOrder) {
     return {
       ...order,
+      facilityName: order.facility?.name,
       customerName: order.customer?.user?.name,
       customerEmail: order.customer?.user?.email,
       customerPhone: order.customer?.user?.phone,

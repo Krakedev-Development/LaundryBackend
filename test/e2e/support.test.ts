@@ -68,6 +68,8 @@ describe('puntos y canjes', () => {
 
   it('canjear reserva puntos; el rechazo los devuelve y la aprobación los consume', async () => {
     const c = await w.newClient('redeem@test.local');
+    // Con un pedido en la sede el cliente queda al alcance del supervisor que revisa el canje.
+    await w.order(c);
     await t.prisma.pointsLedgerEntry.create({
       data: { customerId: c.customerId, points: 30, reason: 'FIXTURE' },
     });

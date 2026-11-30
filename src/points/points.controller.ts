@@ -9,6 +9,8 @@ import {
 } from '@nestjs/common';
 import {
   IsBoolean,
+  IsInt,
+  IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
@@ -30,6 +32,12 @@ class ReviewRedemptionDto {
   @IsOptional() @IsString() @MaxLength(300) reason?: string;
 }
 
+class AdjustPointsDto {
+  @IsUUID() customerId: string;
+  @IsInt() points: number;
+  @IsString() @IsNotEmpty() @MaxLength(300) reason: string;
+}
+
 @Controller()
 export class PointsController {
   constructor(private readonly points: PointsService) {}
@@ -46,7 +54,19 @@ export class PointsController {
     return this.points.redeem(user, dto.rewardId);
   }
 
-  // Cliente: sus solicitudes. Personal: todas, filtrables por estado.
+  @Roles('ADMIN', 'SUPERVISOR')
+  @Get('customers/:id/points')
+  customerPoints(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.points.customerLedger(user, id);
+  }
+
+  @Roles('ADMIN')
+  @Post('points/adjust')
+  adjust(@CurrentUser() actor: AuthUser, @Body() dto: AdjustPointsDto) {
+    return this.points.adjust(actor, dto);
+  }
+
+  // Cliente: sus solicitudes. Personal: las de su alcance (supervisor: su sede), por estado.
   @Roles('CLIENT', 'ADMIN', 'SUPERVISOR')
   @Get('redemptions')
   list(@CurrentUser() user: AuthUser, @Query('status') status?: string) {
