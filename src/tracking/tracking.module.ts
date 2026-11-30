@@ -2,6 +2,7 @@ import { Global, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { PrismaModule } from '../prisma/prisma.module';
+import { DriverStatusService } from './driver-status.service';
 import { MapboxDirectionsService } from './mapbox-directions.service';
 import { OrderEtaService } from './order-eta.service';
 import { TrackingGateway } from './tracking.gateway';
@@ -18,7 +19,7 @@ import { TrackingGateway } from './tracking.gateway';
       }),
     }),
   ],
-  providers: [MapboxDirectionsService, TrackingGateway, OrderEtaService],
-  exports: [MapboxDirectionsService, TrackingGateway, OrderEtaService],
+  providers: [MapboxDirectionsService, TrackingGateway, OrderEtaService, DriverStatusService],
+  exports: [MapboxDirectionsService, TrackingGateway, OrderEtaService, DriverStatusService],
 })
 export class TrackingModule {}

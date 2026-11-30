@@ -144,7 +144,7 @@ export function evaluateDriverCandidates(
     const failReasons: string[] = [];
     if (d.status !== 'AVAILABLE' && d.status !== 'ON_SERVICE') {
       failReasons.push(
-        d.status === 'BREAK' ? 'Chofer en descanso' : 'Chofer desconectado',
+        d.status === 'BREAK' ? 'Chofer en pausa por falta de conexión' : 'Chofer desconectado',
       );
     }
     if (d.facilityId !== ctx.facilityId) {

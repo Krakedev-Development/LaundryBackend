@@ -5,6 +5,7 @@ import {
   Param,
   ParseUUIDPipe,
   Patch,
+  Put,
   Query,
 } from '@nestjs/common';
 import {
@@ -17,6 +18,7 @@ import {
   LocationHistoryQuery,
   UpdateDriverDto,
   UpdateLocationDto,
+  UpdateMyStatusDto,
 } from './dto/drivers.dto';
 import { DriversService } from './drivers.service';
 
@@ -35,6 +37,12 @@ export class DriversController {
   @Patch('me/location')
   updateLocation(@CurrentUser() user: AuthUser, @Body() dto: UpdateLocationDto) {
     return this.drivers.updateLocation(user, dto);
+  }
+
+  @Roles('DRIVER')
+  @Put('me/status')
+  updateMyStatus(@CurrentUser() user: AuthUser, @Body() dto: UpdateMyStatusDto) {
+    return this.drivers.updateMyStatus(user, dto.status);
   }
 
   @Roles('ADMIN', 'SUPERVISOR')
