@@ -64,6 +64,7 @@ const ORDER_INCLUDE = {
   legs: { include: { slot: true, driver: { select: { userId: true } } }, orderBy: { kind: 'asc' } },
   events: { orderBy: { createdAt: 'asc' } },
   weightTier: { select: { id: true, name: true } },
+  facility: { select: { id: true, name: true, address: true } },
   customer: {
     select: {
       id: true,
@@ -1550,6 +1551,7 @@ export class OrdersService {
   private view(order: FullOrder) {
     return {
       ...order,
+      facilityName: order.facility?.name,
       customerName: order.customer?.user?.name,
       customerEmail: order.customer?.user?.email,
       customerPhone: order.customer?.user?.phone,
