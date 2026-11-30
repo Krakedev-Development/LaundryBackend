@@ -730,6 +730,8 @@ model Order {
   estimatedWeightLb  Decimal?           @db.Decimal(10, 2)
   // Precio por libra del rango elegido, congelado al crear: cambios posteriores no lo afectan.
   pricePerPound      Decimal?           @db.Decimal(12, 4)
+  // Libras cubiertas por el peso incluido de la membresía (bolsa del periodo); no se cobran.
+  includedWeightLb   Decimal?           @db.Decimal(10, 2)
   weightTierId       String?            @db.Uuid
   weightTier         WeightTier?        @relation(fields: [weightTierId], references: [id])
   itemsSubtotal      Decimal            @default(0) @db.Decimal(12, 2)

@@ -5,6 +5,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
+import { coverWeight, remainingIncludedLb } from '../customers/included-weight';
+import { isMembershipActive } from '../customers/membership.util';
 import { Prisma } from '../generated/prisma/client';
 import { OrdersService, type FullOrder } from '../orders/orders.service';
 import { computePricing } from '../orders/pricing';
@@ -20,6 +22,8 @@ const D = Prisma.Decimal;
 type Tx = Prisma.TransactionClient;
 // Constante física de conversión, no una regla de negocio.
 const GRAMS_PER_POUND = '453.59237';
+const gramsToLb = (grams: number) =>
+  new Prisma.Decimal(grams).div(GRAMS_PER_POUND).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
 const isStaff = (u: AuthUser) => u.role === 'ADMIN' || u.role === 'SUPERVISOR';
 
 @Injectable()
@@ -39,9 +43,13 @@ export class AdjustmentsService {
     if (await this.prisma.weightMeasurement.count({ where: { orderId } }))
       throw new ConflictException('El pedido ya fue pesado.');
 
+    const perWeight = order.pricingModel === 'PER_WEIGHT';
+    const covered = perWeight
+      ? await this.coveredLb(this.prisma, order, dto.weightGrams)
+      : null;
     const recomputed =
-      order.pricingModel === 'PER_WEIGHT'
-        ? await this.recompute(order, dto.weightGrams)
+      perWeight && covered
+        ? await this.recompute(order, dto.weightGrams, covered)
         : null;
 
     await this.prisma.$transaction(async (tx) => {
@@ -67,9 +75,23 @@ export class AdjustmentsService {
             },
           });
         }
+        // Sin aumento el ajuste ya queda aprobado: se fija cuánto usa de la bolsa de la membresía.
+        // Con aumento se fija al aprobarlo (finalize), por si el cliente lo rechaza.
+        let includedWeightLb: Prisma.Decimal | null | undefined;
+        if (!diff.gt(0) && covered) {
+          await this.wallet.lockCustomer(tx, order.customerId);
+          if ((await this.coveredLb(tx, order, dto.weightGrams)).lt(covered))
+            throw new ConflictException(
+              'Cambió el peso incluido disponible de la membresía del cliente. Reintenta.',
+            );
+          includedWeightLb = covered.gt(0) ? covered : null;
+        }
         await tx.order.update({
           where: { id: orderId },
-          data: { pricingStatus: diff.gt(0) ? 'ADJUSTMENT_PENDING' : 'CALCULATED' },
+          data: {
+            pricingStatus: diff.gt(0) ? 'ADJUSTMENT_PENDING' : 'CALCULATED',
+            ...(includedWeightLb !== undefined ? { includedWeightLb } : {}),
+          },
         });
       }
       await this.orders.applyTransition(tx, order, 'INSPECTION', user, 'Peso registrado');
@@ -211,7 +233,9 @@ export class AdjustmentsService {
         where: { orderId: order.id },
         orderBy: { createdAt: 'desc' },
       });
-      const p = await this.recompute(order, weight.weightGrams);
+      await this.wallet.lockCustomer(tx, order.customerId);
+      const covered = await this.coveredLb(tx, order, weight.weightGrams);
+      const p = await this.recompute(order, weight.weightGrams, covered);
       baseTotal = p.total;
       data = {
         itemsSubtotal: p.itemsSubtotal,
@@ -219,6 +243,7 @@ export class AdjustmentsService {
         membershipDiscount: p.membershipDiscount,
         discount: p.discount,
         tax: p.tax,
+        includedWeightLb: covered.gt(0) ? covered : null,
       };
     } else {
       data = {};
@@ -255,8 +280,18 @@ export class AdjustmentsService {
 
   // ---- Utilidades
 
-  // Recalcula un pedido por peso con las condiciones congeladas al crearlo.
-  private async recompute(order: FullOrder, weightGrams: number) {
+  // Libras del peso real que cubre la membresía. Lo disponible es lo que queda en la bolsa del
+  // periodo sin contar este pedido, pero nunca menos de lo que el pedido ya tenía reservado
+  // (si la membresía venció entre la creación y el pesaje, la reserva se respeta).
+  private async coveredLb(db: Tx | PrismaService, order: FullOrder, weightGrams: number) {
+    const reserved = new D(order.includedWeightLb ?? 0);
+    const rest = await remainingIncludedLb(db, order.customerId, new Date(), order.id);
+    return coverWeight(gramsToLb(weightGrams), Prisma.Decimal.max(reserved, rest));
+  }
+
+  // Recalcula un pedido por peso con las condiciones congeladas al crearlo; las libras cubiertas
+  // por la membresía no se cobran.
+  private async recompute(order: FullOrder, weightGrams: number, coveredLb: Prisma.Decimal) {
     const policy = await this.prisma.businessPolicy.findUniqueOrThrow({
       where: { version: order.policyVersion },
     });
@@ -264,12 +299,14 @@ export class AdjustmentsService {
       ? await this.prisma.promotion.findUnique({ where: { id: order.promotionId } })
       : null;
     const items = new D(order.itemsSubtotal);
+    // El descuento de la membresía se deduce de lo congelado; si todo el peso estimado quedó
+    // cubierto (subtotal 0), se toma el del plan vigente del cliente.
     const membershipPercent = items.gt(0)
       ? new D(order.membershipDiscount).div(items).mul(100)
-      : new D(0);
+      : await this.activePlanDiscount(order.customerId);
     return computePricing({
       items: [],
-      weightLb: new D(weightGrams).div(GRAMS_PER_POUND).toDecimalPlaces(2, D.ROUND_HALF_UP),
+      weightLb: gramsToLb(weightGrams).sub(coveredLb),
       pricePerPound: new D(order.pricePerPound!),
       extras: order.extras.map((e) => new D(e.price)),
       membershipPercent,
@@ -280,6 +317,21 @@ export class AdjustmentsService {
       taxRate: new D(policy.taxRate!),
       taxIncluded: policy.taxIncluded!,
     });
+  }
+
+  private async activePlanDiscount(customerId: string) {
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: {
+        membershipPlanId: true,
+        membershipStatus: true,
+        membershipExpiresAt: true,
+        membershipPlan: { select: { active: true, garmentDiscountPercent: true } },
+      },
+    });
+    return customer?.membershipPlan?.active && isMembershipActive(customer)
+      ? new D(customer.membershipPlan.garmentDiscountPercent)
+      : new D(0);
   }
 
   private async staffOrder(

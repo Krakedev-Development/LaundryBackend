@@ -16,6 +16,7 @@ import {
   type TimeSlot,
 } from '../generated/prisma/client';
 import { CustomersService } from '../customers/customers.service';
+import { coverWeight, remainingIncludedLb } from '../customers/included-weight';
 import { currentWeekStart, isMembershipActive } from '../customers/membership.util';
 import { pointInPolygon, type LatLng } from '../geo/geo.service';
 import { PolicyService } from '../policy/policy.service';
@@ -219,6 +220,13 @@ export class OrdersService {
     const perWeight = !hasItems;
     const tier = perWeight ? await this.activeWeightTier(dto.weightTierId!) : null;
     const pricePerPound = tier ? new D(tier.pricePerPound) : undefined;
+    // Peso incluido de la membresía: cubre libras con la bolsa del periodo y esas no se cobran.
+    const includedLb = tier
+      ? coverWeight(
+          new D(tier.estimatedWeightLb),
+          await remainingIncludedLb(this.prisma, customer.id, now),
+        )
+      : new D(0);
     const taxRate = new D(await this.policies.requireParam('taxRate', policy));
     const taxIncluded = await this.policies.requireParam('taxIncluded', policy);
     const pickupFee = new D(await this.policies.requireParam('pickupFee', policy));
@@ -247,7 +255,7 @@ export class OrdersService {
 
     const price = computePricing({
       items: lines,
-      weightLb: tier ? new D(tier.estimatedWeightLb) : undefined,
+      weightLb: tier ? new D(tier.estimatedWeightLb).sub(includedLb) : undefined,
       pricePerPound,
       extras: extras.map((e) => new D(e.price)),
       membershipPercent: activePlan ? new D(activePlan.garmentDiscountPercent) : new D(0),
@@ -299,7 +307,8 @@ export class OrdersService {
       return await this.prisma.$transaction(async (tx) => {
         const needsCustomerLock =
           (freeLogisticsApplied && activePlan?.weeklyPickups != null && activePlan.weeklyPickups > 0) ||
-          Boolean(promotion && (promotion.maxUsesPerCustomer != null || promotion.firstOrderOnly));
+          Boolean(promotion && (promotion.maxUsesPerCustomer != null || promotion.firstOrderOnly)) ||
+          includedLb.gt(0);
         if (needsCustomerLock) {
           await this.wallet.lockCustomer(tx, customer.id);
         }
@@ -315,6 +324,15 @@ export class OrdersService {
           if (usedInTx >= activePlan.weeklyPickups) {
             throw new ConflictException(
               'Se agotaron tus envíos gratis semanales. Reintenta para recalcular.',
+            );
+          }
+        }
+        if (includedLb.gt(0)) {
+          // Otro pedido simultáneo pudo usar la misma bolsa: se revisa con el cliente bloqueado.
+          const available = await remainingIncludedLb(tx, customer.id, now);
+          if (available.lt(includedLb)) {
+            throw new ConflictException(
+              'Cambió el peso incluido disponible de tu membresía. Reintenta para recalcular.',
             );
           }
         }
@@ -365,6 +383,7 @@ export class OrdersService {
             paymentMethodKind: dto.paymentMethodKind,
             estimatedWeightLb: tier?.estimatedWeightLb ?? null,
             pricePerPound: pricePerPound ?? null,
+            includedWeightLb: includedLb.gt(0) ? includedLb : null,
             weightTierId: tier?.id ?? null,
             itemsSubtotal: price.itemsSubtotal,
             extrasTotal: price.extrasTotal,
