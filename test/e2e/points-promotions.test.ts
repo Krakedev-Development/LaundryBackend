@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { bearer, bootApp, type TestApp } from '../helpers';
+import { bearer, bootApp, createUser, login, type TestApp } from '../helpers';
 import { api, buildWorld, type World } from '../world';
 
 let t: TestApp;
@@ -264,5 +264,70 @@ describe('puntos y promociones reales', () => {
       .set(as(c.token))
       .send({ code: personalCode, subtotal: 10 })
       .expect(422);
+  });
+});
+
+describe('alcance del supervisor en puntos y canjes', () => {
+  it('el supervisor solo ve y revisa puntos y canjes de clientes de su sede', async () => {
+    const http = t.http;
+    const own = await w.newClient('scope.own@test.local');
+    const outside = await w.newClient('scope.out@test.local');
+    // El cliente es de la sede donde tiene pedidos; `outside` no tiene ninguno.
+    await w.order(own);
+
+    for (const c of [own, outside]) {
+      await http.post(`${api}/points/adjust`).set(as(w.admin))
+        .send({ customerId: c.customerId, points: 200, reason: 'Saldo de prueba' }).expect(201);
+    }
+    const reward = (
+      await http.post(`${api}/catalog/rewards`).set(as(w.admin))
+        .send({ title: 'Recompensa alcance', pointsCost: 50 }).expect(201)
+    ).body;
+    const ownRed = (await http.post(`${api}/points/redeem`).set(as(own.token)).send({ rewardId: reward.id }).expect(201)).body;
+    const outRed = (await http.post(`${api}/points/redeem`).set(as(outside.token)).send({ rewardId: reward.id }).expect(201)).body;
+
+    // Canjes: el supervisor ve solo los de su sede; el administrador, todos.
+    const supList = (await http.get(`${api}/redemptions`).set(as(w.supervisor)).expect(200)).body;
+    const supIds = supList.map((r: { id: string }) => r.id);
+    assert.ok(supIds.includes(ownRed.id));
+    assert.ok(!supIds.includes(outRed.id));
+    const adminIds = (await http.get(`${api}/redemptions`).set(as(w.admin)).expect(200)).body.map(
+      (r: { id: string }) => r.id,
+    );
+    assert.ok(adminIds.includes(outRed.id));
+
+    // Historial de puntos: fuera de su sede responde como si el cliente no existiera.
+    await http.get(`${api}/customers/${own.customerId}/points`).set(as(w.supervisor)).expect(200);
+    await http.get(`${api}/customers/${outside.customerId}/points`).set(as(w.supervisor)).expect(404);
+
+    // Revisión: no puede aprobar canjes de otra sede, y el canje sigue pendiente.
+    await http.post(`${api}/redemptions/${outRed.id}/review`).set(as(w.supervisor)).send({ approve: true }).expect(404);
+    await http.post(`${api}/redemptions/${ownRed.id}/review`).set(as(w.supervisor)).send({ approve: true }).expect(201);
+    const stillPending = await t.prisma.rewardRedemption.findUniqueOrThrow({ where: { id: outRed.id } });
+    assert.equal(stillPending.status, 'PENDING');
+
+    // Directorio: solo los clientes de su sede, con sus puntos.
+    const dir = (await http.get(`${api}/customers`).set(as(w.supervisor)).expect(200)).body;
+    const row = (id: string) => dir.find((r: { id: string }) => r.id === id);
+    assert.equal(row(own.customerId).pointsBalance, 150);
+    assert.equal(row(outside.customerId), undefined);
+    const adminDir = (await http.get(`${api}/customers`).set(as(w.admin)).expect(200)).body;
+    assert.equal(adminDir.find((r: { id: string }) => r.id === outside.customerId).pointsBalance, 150);
+
+    // Un supervisor de otra sede no ve a ninguno de los dos.
+    const facility = await t.prisma.facility.findUniqueOrThrow({ where: { id: w.facilityId } });
+    const otherFacility = await t.prisma.facility.create({
+      data: { zoneId: facility.zoneId, name: 'Sede alcance puntos', address: 'Av. Otra', latitude: 1, longitude: 1 },
+    });
+    const otherSup = await createUser(t, { email: 'sup-scope-points@test.local', password: 'Password123', role: 'SUPERVISOR' });
+    await t.prisma.user.update({ where: { id: otherSup.id }, data: { facilityId: otherFacility.id } });
+    const otherToken = await login(t, otherSup.email, 'Password123');
+    const otherIds = (await http.get(`${api}/redemptions`).set(as(otherToken)).expect(200)).body.map(
+      (r: { id: string }) => r.id,
+    );
+    assert.ok(!otherIds.includes(ownRed.id) && !otherIds.includes(outRed.id));
+    await http.get(`${api}/customers/${own.customerId}/points`).set(as(otherToken)).expect(404);
+    const otherDir = (await http.get(`${api}/customers`).set(as(otherToken)).expect(200)).body;
+    assert.ok(!otherDir.some((r: { id: string }) => r.id === own.customerId || r.id === outside.customerId));
   });
 });

@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { CustomersService } from '../customers/customers.service';
+import { staffCustomerWhere } from '../customers/staff-scope';
 import { Prisma } from '../generated/prisma/client';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -108,7 +109,7 @@ export class PointsService {
       throw new BadRequestException('Estado desconocido.');
     if (isStaff(user))
       return this.prisma.rewardRedemption.findMany({
-        where: parsed ? { status: parsed } : {},
+        where: { ...(parsed ? { status: parsed } : {}), customer: staffCustomerWhere(user) },
         include: {
           reward: { select: { title: true, fulfillmentType: true } },
           customer: { select: { id: true, user: { select: { name: true, email: true } } } },
@@ -126,9 +127,10 @@ export class PointsService {
 
   // ---- Personal
 
-  async customerLedger(customerId: string) {
-    const customer = await this.prisma.customer.findUnique({
-      where: { id: customerId },
+  async customerLedger(user: AuthUser, customerId: string) {
+    // Un supervisor solo ve clientes de su sede; fuera de ella responde como si no existiera.
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, ...staffCustomerWhere(user) },
       select: { id: true },
     });
     if (!customer) throw new NotFoundException('El cliente no existe.');
@@ -244,6 +246,11 @@ export class PointsService {
       throw new BadRequestException('Indica el motivo del rechazo.');
     const now = new Date();
     return this.prisma.$transaction(async (tx) => {
+      // Un supervisor solo revisa canjes de clientes de su sede.
+      const visible = await tx.rewardRedemption.count({
+        where: { id, customer: staffCustomerWhere(actor) },
+      });
+      if (!visible) throw new NotFoundException('La solicitud no existe.');
       const { count } = await tx.rewardRedemption.updateMany({
         where: { id, status: 'PENDING' },
         data: {

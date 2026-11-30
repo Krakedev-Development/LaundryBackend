@@ -9,6 +9,7 @@ import {
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { staffCustomerWhere } from './staff-scope';
 import { WalletService } from '../wallet/wallet.service';
 import type {
   AdminSetMembershipDto,
@@ -355,11 +356,12 @@ export class CustomersService {
   }
 
   // Directorio del administrador: clientes con identidad aprobada.
-  async directory() {
+  async directory(user: AuthUser) {
     const now = new Date();
     const customers = await this.prisma.customer.findMany({
-      // Solo clientes con identidad aprobada; las solicitudes pendientes se revisan en KYC.
-      where: { kycStatus: 'APPROVED' },
+      // Solo clientes con identidad aprobada; las solicitudes pendientes se revisan en KYC. El
+      // supervisor ve solo los clientes de su sede (con pedidos en ella).
+      where: { kycStatus: 'APPROVED', ...staffCustomerWhere(user) },
       orderBy: { createdAt: 'desc' },
       include: {
         user: { select: { name: true, email: true, phone: true } },

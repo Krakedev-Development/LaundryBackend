@@ -74,7 +74,7 @@ export class CustomersController {
   }
 }
 
-// Directorio de clientes aprobados, para administrador y supervisor. La revisión de
+// Directorio de clientes aprobados: el administrador ve todos y el supervisor los de su sede. La revisión de
 // identidad (KYC) sigue siendo exclusiva del administrador en su propio módulo.
 @Roles('ADMIN', 'SUPERVISOR')
 @Controller('customers')
@@ -82,8 +82,8 @@ export class CustomersDirectoryController {
   constructor(private readonly customers: CustomersService) {}
 
   @Get()
-  directory() {
-    return this.customers.directory();
+  directory(@CurrentUser() user: AuthUser) {
+    return this.customers.directory(user);
   }
 
   @Roles('ADMIN')

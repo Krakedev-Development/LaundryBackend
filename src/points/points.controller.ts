@@ -56,8 +56,8 @@ export class PointsController {
 
   @Roles('ADMIN', 'SUPERVISOR')
   @Get('customers/:id/points')
-  customerPoints(@Param('id', ParseUUIDPipe) id: string) {
-    return this.points.customerLedger(id);
+  customerPoints(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.points.customerLedger(user, id);
   }
 
   @Roles('ADMIN')
@@ -66,7 +66,7 @@ export class PointsController {
     return this.points.adjust(actor, dto);
   }
 
-  // Cliente: sus solicitudes. Personal: todas, filtrables por estado.
+  // Cliente: sus solicitudes. Personal: las de su alcance (supervisor: su sede), por estado.
   @Roles('CLIENT', 'ADMIN', 'SUPERVISOR')
   @Get('redemptions')
   list(@CurrentUser() user: AuthUser, @Query('status') status?: string) {
