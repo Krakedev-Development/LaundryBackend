@@ -427,4 +427,58 @@ describe('fotos en promociones y notificaciones de negocio', () => {
     assert.equal(deleted.body.imageUrl, null);
     await http.get(`${api}/catalog/promotions/${promoId}/image`).expect(404);
   });
+
+  it('guarda un encuadre por formato, lo entrega al cliente y lo borra con la imagen', async () => {
+    const http = t.http;
+    const c = await w.newClient('promo.crops@test.local');
+    const crops = {
+      banner: { zoom: 1.5, cx: 0.3, cy: 0.5 },
+      card: { zoom: 1, cx: 0.5, cy: 0.4 },
+    };
+    const created = await http
+      .post(`${api}/catalog/promotions`)
+      .set(as(w.admin))
+      .send({ code: 'ENCUADRE', name: 'Encuadres', discountType: 'PERCENTAGE', discountValue: 10, imageCrops: crops })
+      .expect(201);
+    assert.deepEqual(created.body.imageCrops, crops);
+    const id = created.body.id as string;
+
+    // Valores fuera de rango o campos desconocidos se rechazan.
+    for (const imageCrops of [
+      { banner: { zoom: 5, cx: 0.5, cy: 0.5 } },
+      { card: { zoom: 1, cx: 1.2, cy: 0.5 } },
+      { poster: { zoom: 1, cx: 0.5, cy: 0.5 } },
+    ])
+      await http.patch(`${api}/catalog/promotions/${id}`).set(as(w.admin)).send({ imageCrops }).expect(400);
+
+    // Cambiar un formato no toca los otros campos; el cliente recibe los encuadres.
+    const detail = { ...crops, detail: { zoom: 2, cx: 0.6, cy: 0.5 } };
+    const updated = await http
+      .patch(`${api}/catalog/promotions/${id}`)
+      .set(as(w.admin))
+      .send({ imageCrops: detail })
+      .expect(200);
+    assert.deepEqual(updated.body.imageCrops, detail);
+    assert.equal(updated.body.name, 'Encuadres');
+    const listed = (await http.get(`${api}/catalog/promotions`).set(as(c.token)).expect(200)).body.find(
+      (p: { id: string }) => p.id === id,
+    );
+    assert.deepEqual(listed.imageCrops, detail);
+
+    // Una edición sin imageCrops los conserva; null los quita.
+    await http.patch(`${api}/catalog/promotions/${id}`).set(as(w.admin)).send({ name: 'Encuadres 2' }).expect(200);
+    const kept = await http.get(`${api}/catalog/promotions`).set(as(w.admin)).expect(200);
+    assert.deepEqual(kept.body.find((p: { id: string }) => p.id === id).imageCrops, detail);
+    const cleared = await http
+      .patch(`${api}/catalog/promotions/${id}`)
+      .set(as(w.admin))
+      .send({ imageCrops: null })
+      .expect(200);
+    assert.equal(cleared.body.imageCrops, null);
+
+    // Al eliminar la imagen, los encuadres dejan de aplicar.
+    await http.patch(`${api}/catalog/promotions/${id}`).set(as(w.admin)).send({ imageCrops: crops }).expect(200);
+    const noImage = await http.delete(`${api}/catalog/promotions/${id}/image`).set(as(w.admin)).expect(200);
+    assert.equal(noImage.body.imageCrops, null);
+  });
 });

@@ -16,6 +16,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { promotionIsCurrent, promotionWindowWhere } from './promotion-window';
 import type {
   CreatePromotionDto,
+  PromotionImageCropsDto,
   CreateRewardDto,
   UpdatePromotionDto,
   UpdateRewardDto,
@@ -489,7 +490,7 @@ export class CatalogService {
     return this.prisma.$transaction(async (tx) => {
       const promo = await tx.promotion
         .create({
-          data: this.clean({ ...dto }) as Prisma.PromotionCreateInput,
+          data: this.clean({ ...dto, imageCrops: this.cropsData(dto.imageCrops) }) as Prisma.PromotionCreateInput,
           omit: { imageData: true },
         })
         .catch((e) => this.mapUnique(e));
@@ -540,7 +541,7 @@ export class CatalogService {
     return this.prisma.$transaction(async (tx) => {
       const promo = await tx.promotion.update({
         where: { id },
-        data: this.clean({ ...dto }) as Prisma.PromotionUpdateInput,
+        data: this.clean({ ...dto, imageCrops: this.cropsData(dto.imageCrops) }) as Prisma.PromotionUpdateInput,
         omit: { imageData: true },
       });
       await this.audit(tx, actor, 'promotion.updated', id);
@@ -597,6 +598,8 @@ export class CatalogService {
           imageData: null,
           imageMimeType: null,
           imageUpdatedAt: null,
+          // Sin imagen, los encuadres ya no aplican.
+          imageCrops: Prisma.DbNull,
         },
         omit: { imageData: true },
       });
@@ -666,6 +669,13 @@ export class CatalogService {
       throw new BadRequestException(
         'La vigencia es inválida: validFrom debe ser anterior a validUntil.',
       );
+  }
+
+  // Encuadres como JSON plano; null los borra (DbNull) y undefined no los toca.
+  private cropsData(crops: PromotionImageCropsDto | null | undefined) {
+    if (crops === undefined) return undefined;
+    if (crops === null) return Prisma.DbNull;
+    return JSON.parse(JSON.stringify(crops)) as Prisma.InputJsonValue;
   }
 
   private clean(data: Record<string, unknown>) {
