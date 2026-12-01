@@ -588,6 +588,9 @@ model Promotion {
   firstOrderOnly     Boolean      @default(false)
   customerId         String?      @db.Uuid
   customer           Customer?    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  imageData          Bytes?
+  imageMimeType      String?
+  imageUpdatedAt     DateTime?
   active             Boolean      @default(true)
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt
