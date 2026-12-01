@@ -331,3 +331,100 @@ describe('alcance del supervisor en puntos y canjes', () => {
     assert.ok(!otherDir.some((r: { id: string }) => r.id === own.customerId || r.id === outside.customerId));
   });
 });
+
+describe('fotos en promociones y notificaciones de negocio', () => {
+  it('sube, sirve públicamente y elimina foto de promoción y notifica promociones, billetera y membresía', async () => {
+    const http = t.http;
+    const c = await w.newClient('promo.photo@test.local');
+
+    const promoRes = await http
+      .post(`${api}/catalog/promotions`)
+      .set(as(w.admin))
+      .send({
+        code: 'FOTO25',
+        name: 'Promo con Banner',
+        description: 'Descuento con imagen',
+        discountType: 'PERCENTAGE',
+        discountValue: 25,
+      })
+      .expect(201);
+    const promoId = promoRes.body.id as string;
+    assert.equal(promoRes.body.hasImage, false);
+    assert.equal(promoRes.body.imageUrl, null);
+    assert.equal('imageData' in promoRes.body, false);
+
+    // Subida de archivo no válido -> 400
+    await http
+      .put(`${api}/catalog/promotions/${promoId}/image`)
+      .set(as(w.admin))
+      .attach('file', Buffer.from('not-an-image'), {
+        filename: 'bad.txt',
+        contentType: 'text/plain',
+      })
+      .expect(400);
+
+    // Subida de PNG válido -> 200 y URL pública funciona sin token
+    const tinyPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+      0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+      0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    const uploaded = await http
+      .put(`${api}/catalog/promotions/${promoId}/image`)
+      .set(as(w.admin))
+      .attach('file', tinyPng, { filename: 'banner.png', contentType: 'image/png' })
+      .expect(200);
+    assert.equal(uploaded.body.hasImage, true);
+    assert.ok(String(uploaded.body.imageUrl).includes(`/catalog/promotions/${promoId}/image`));
+    assert.equal('imageData' in uploaded.body, false);
+
+    const listClient = await http.get(`${api}/catalog/promotions`).set(as(c.token)).expect(200);
+    const listedPromo = listClient.body.find((p: { id: string }) => p.id === promoId);
+    assert.equal(listedPromo.hasImage, true);
+    assert.equal('imageData' in listedPromo, false);
+
+    const imgRes = await http.get(`${api}/catalog/promotions/${promoId}/image`).expect(200);
+    assert.equal(imgRes.headers['content-type'], 'image/png');
+
+    // Abono manual en billetera y asignación de membresía generan notificaciones al cliente
+    await http
+      .post(`${api}/wallet/credits`)
+      .set(as(w.admin))
+      .send({ customerId: c.customerId, amount: 30, reference: 'BONO-TEST' })
+      .expect(201);
+
+    const planRes = await http
+      .post(`${api}/catalog/memberships`)
+      .set(as(w.admin))
+      .send({
+        name: 'Plan Notif Test',
+        priceMonthly: 15,
+        garmentDiscountPercent: 10,
+        benefits: ['10% de descuento'],
+      })
+      .expect(201);
+    await http
+      .put(`${api}/customers/${c.customerId}/membership`)
+      .set(as(w.admin))
+      .send({ planId: planRes.body.id })
+      .expect(200);
+
+    const inbox = await http.get(`${api}/notifications`).set(as(c.token)).expect(200);
+    const categories = (inbox.body.data as Array<{ category: string }>).map((n) => n.category);
+    assert.ok(categories.includes('PROMO'));
+    assert.ok(categories.includes('WALLET'));
+    assert.ok(categories.includes('MEMBERSHIP'));
+
+    // Eliminar imagen -> 200 y GET imagen responde 404
+    const deleted = await http
+      .delete(`${api}/catalog/promotions/${promoId}/image`)
+      .set(as(w.admin))
+      .expect(200);
+    assert.equal(deleted.body.hasImage, false);
+    assert.equal(deleted.body.imageUrl, null);
+    await http.get(`${api}/catalog/promotions/${promoId}/image`).expect(404);
+  });
+});
