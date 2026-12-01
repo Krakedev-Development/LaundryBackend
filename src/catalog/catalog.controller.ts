@@ -256,6 +256,7 @@ export class CatalogController {
   @Public()
   @Get('promotions/:id/image')
   @Header('Cache-Control', 'public, max-age=3600')
+  @Header('Cross-Origin-Resource-Policy', 'cross-origin')
   @Header('X-Content-Type-Options', 'nosniff')
   async promotionImage(@Param('id', ParseUUIDPipe) id: string) {
     const { data, mimeType } = await this.catalog.getPromotionImage(id);

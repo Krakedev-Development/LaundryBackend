@@ -13,6 +13,7 @@ import { Prisma } from '../generated/prisma/client';
 import { detectImageMime } from '../kyc/image-type';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { promotionIsCurrent, promotionWindowWhere } from './promotion-window';
 import type {
   CreatePromotionDto,
   CreateRewardDto,
@@ -306,13 +307,12 @@ export class CatalogService {
           })
         : null;
 
-    const promos = await this.prisma.promotion.findMany({
+    const candidates = await this.prisma.promotion.findMany({
       omit: { imageData: true },
       where: {
         active: true,
         AND: [
-          { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
-          { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
+          ...promotionWindowWhere(now),
           {
             OR: [
               { customerId: null },
@@ -323,6 +323,8 @@ export class CatalogService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    const timezone = await this.policyTimezone();
+    const promos = candidates.filter((p) => promotionIsCurrent(p, now, timezone));
     if (!promos.length) return [];
 
     const ids = promos.map((p) => p.id);
@@ -397,9 +399,7 @@ export class CatalogService {
     }
 
     const now = new Date();
-    const inWindow =
-      (!promo.validFrom || promo.validFrom <= now) &&
-      (!promo.validUntil || promo.validUntil >= now);
+    const inWindow = promotionIsCurrent(promo, now, await this.policyTimezone());
     if (!inWindow) {
       throw new UnprocessableEntityException('La promoción no está vigente.');
     }
@@ -652,6 +652,14 @@ export class CatalogService {
   }
 
   // ---- Utilidades
+
+  private async policyTimezone() {
+    const policy = await this.prisma.businessPolicy.findFirst({
+      where: { active: true },
+      select: { timezone: true },
+    });
+    return policy?.timezone ?? 'UTC';
+  }
 
   private assertWindow(from?: Date, until?: Date) {
     if (from && until && from >= until)

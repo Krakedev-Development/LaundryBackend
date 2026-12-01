@@ -20,6 +20,7 @@ import { coverWeight, remainingIncludedLb } from '../customers/included-weight';
 import { currentWeekStart, isMembershipActive } from '../customers/membership.util';
 import { pointInPolygon, type LatLng } from '../geo/geo.service';
 import { PolicyService } from '../policy/policy.service';
+import { promotionIsCurrent } from '../catalog/promotion-window';
 import { PrismaService } from '../prisma/prisma.service';
 import { SlotsService } from '../slots/slots.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -260,7 +261,7 @@ export class OrdersService {
       extras: extras.map((e) => new D(e.price)),
       membershipPercent: activePlan ? new D(activePlan.garmentDiscountPercent) : new D(0),
       promotion:
-        promotion && this.promotionApplies(promotion, now)
+        promotion && promotionIsCurrent(promotion, now, policy.timezone)
           ? { type: promotion.discountType, value: new D(promotion.discountValue) }
           : null,
       logisticsFee: freeLogisticsApplied ? new D(0) : pickupFee.add(deliveryFee),
@@ -268,7 +269,7 @@ export class OrdersService {
       taxIncluded,
     });
     if (promotion) {
-      if (!this.promotionApplies(promotion, now))
+      if (!promotionIsCurrent(promotion, now, policy.timezone))
         throw new UnprocessableEntityException('La promoción no está vigente.');
       if (promotion.firstOrderOnly) {
         const prior = await this.prisma.order.count({
@@ -1503,10 +1504,6 @@ export class OrdersService {
       throw new NotFoundException('La promoción no existe.');
     }
     return promo;
-  }
-
-  private promotionApplies(p: { validFrom: Date | null; validUntil: Date | null }, now: Date) {
-    return (!p.validFrom || p.validFrom <= now) && (!p.validUntil || p.validUntil >= now);
   }
 
   // Todos los estados del modelo, también los que no salen de una transición (INCIDENT,
