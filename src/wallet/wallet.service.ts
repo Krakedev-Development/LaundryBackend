@@ -3,11 +3,13 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   forwardRef,
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { CustomersService } from '../customers/customers.service';
 import { Prisma, type LedgerEntryType } from '../generated/prisma/client';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { ManualCreditDto, PageQuery, WaiveChargeDto } from './dto/wallet.dto';
 
@@ -33,6 +35,9 @@ export class WalletService {
     private readonly prisma: PrismaService,
     @Inject(forwardRef(() => CustomersService))
     private readonly customers: CustomersService,
+    @Optional()
+    @Inject(forwardRef(() => NotificationsService))
+    private readonly notifications?: NotificationsService,
   ) {}
 
   async balance(
@@ -154,6 +159,13 @@ export class WalletService {
           after: { ledgerEntryId: entry.id, amount: dto.amount, reference: dto.reference },
         },
       });
+      await this.notifications?.notify(tx, customer.id, {
+        category: 'WALLET',
+        title: 'Abono en tu billetera',
+        body: `Recibiste un abono de $${Number(dto.amount).toFixed(2)} en tu billetera.`,
+        data: { type: 'WALLET', entryId: entry.id },
+        channelId: 'orders',
+      });
       return { entry, balance: await this.balance(tx, customer.id) };
     });
   }
@@ -176,7 +188,16 @@ export class WalletService {
           reason: dto.reason.trim(),
         },
       });
-      return tx.customerCharge.findUniqueOrThrow({ where: { id: chargeId } });
+      const charge = await tx.customerCharge.findUniqueOrThrow({ where: { id: chargeId } });
+      await this.notifications?.notify(tx, charge.customerId, {
+        orderId: charge.orderId ?? undefined,
+        category: 'WALLET',
+        title: 'Cargo condonado',
+        body: `Se condonó tu cargo pendiente: ${dto.reason.trim()}`,
+        data: { type: 'WALLET', chargeId: charge.id },
+        channelId: 'orders',
+      });
+      return charge;
     });
   }
 }

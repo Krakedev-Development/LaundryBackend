@@ -1,4 +1,10 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  NotFoundException,
+  Optional,
+  forwardRef,
+} from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { CustomersService } from '../customers/customers.service';
 import type {
@@ -53,6 +59,7 @@ const STATUS_COPY: Partial<Record<OrderStatus, { title: string; body: string }>>
 export class NotificationsService {
   constructor(
     private readonly prisma: PrismaService,
+    @Inject(forwardRef(() => CustomersService))
     private readonly customers: CustomersService,
     private readonly push: PushService,
     @Optional() private readonly trackingGateway?: TrackingGateway,

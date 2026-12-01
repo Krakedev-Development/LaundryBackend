@@ -4,10 +4,12 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   forwardRef,
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { Prisma } from '../generated/prisma/client';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { staffCustomerWhere } from './staff-scope';
 import { WalletService } from '../wallet/wallet.service';
@@ -29,6 +31,9 @@ export class CustomersService {
     private readonly prisma: PrismaService,
     @Inject(forwardRef(() => WalletService))
     private readonly wallet: WalletService,
+    @Optional()
+    @Inject(forwardRef(() => NotificationsService))
+    private readonly notifications?: NotificationsService,
   ) {}
 
   async customerOf(user: AuthUser) {
@@ -195,6 +200,13 @@ export class CustomersService {
           },
         },
       });
+      await this.notifications?.notify(tx, customer.id, {
+        category: 'MEMBERSHIP',
+        title: 'Membresía activada',
+        body: `Tu plan ${plan.name} está activo hasta ${expiresAt.toISOString().slice(0, 10)}.`,
+        data: { type: 'MEMBERSHIP', planId: plan.id },
+        channelId: 'orders',
+      });
 
       const walletBalance = await this.wallet.balance(tx, customer.id);
       return {
@@ -251,6 +263,13 @@ export class CustomersService {
           before: { planId: fresh.membershipPlanId },
         },
       });
+      await this.notifications?.notify(tx, customer.id, {
+        category: 'MEMBERSHIP',
+        title: 'Membresía cancelada',
+        body: 'Tu membresía ha sido cancelada.',
+        data: { type: 'MEMBERSHIP' },
+        channelId: 'orders',
+      });
       return { membershipPlan: null, status: 'CANCELLED' as const };
     });
   }
@@ -292,6 +311,13 @@ export class CustomersService {
             reason: dto.reason?.trim(),
             before: { planId: existing.membershipPlanId },
           },
+        });
+        await this.notifications?.notify(tx, customerId, {
+          category: 'MEMBERSHIP',
+          title: 'Membresía cancelada',
+          body: 'Tu membresía fue cancelada por administración.',
+          data: { type: 'MEMBERSHIP' },
+          channelId: 'orders',
         });
         return {
           customerId,
@@ -343,6 +369,13 @@ export class CustomersService {
           before: { planId: existing.membershipPlanId },
           after: { planId: plan.id, planName: plan.name, expiresAt: expiresAt.toISOString() },
         },
+      });
+      await this.notifications?.notify(tx, customerId, {
+        category: 'MEMBERSHIP',
+        title: 'Membresía activada',
+        body: `Se activó tu plan ${plan.name} hasta ${expiresAt.toISOString().slice(0, 10)}.`,
+        data: { type: 'MEMBERSHIP', planId: plan.id },
+        channelId: 'orders',
       });
 
       return {
