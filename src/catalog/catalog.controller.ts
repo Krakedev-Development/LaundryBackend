@@ -1,19 +1,26 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
+  Header,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
+  StreamableFile,
+  UploadedFile,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import {
   CurrentUser,
   Public,
   Roles,
   type AuthUser,
 } from '../common/decorators/auth.decorators';
-import { CatalogService } from './catalog.service';
+import { CatalogService, MAX_PROMOTION_IMAGE_BYTES } from './catalog.service';
 import {
   CreateExtraDto,
   CreateGarmentDto,
@@ -223,5 +230,36 @@ export class CatalogController {
     @Body() dto: UpdatePromotionDto,
   ) {
     return this.catalog.updatePromotion(u, id, dto);
+  }
+  @Roles('ADMIN')
+  @Put('promotions/:id/image')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: MAX_PROMOTION_IMAGE_BYTES, files: 1 },
+    }),
+  )
+  uploadPromotionImage(
+    @CurrentUser() u: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFile() file?: { buffer: Buffer },
+  ) {
+    return this.catalog.uploadPromotionImage(u, id, file);
+  }
+  @Roles('ADMIN')
+  @Delete('promotions/:id/image')
+  deletePromotionImage(
+    @CurrentUser() u: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.catalog.deletePromotionImage(u, id);
+  }
+  @Public()
+  @Get('promotions/:id/image')
+  @Header('Cache-Control', 'public, max-age=3600')
+  @Header('Cross-Origin-Resource-Policy', 'cross-origin')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async promotionImage(@Param('id', ParseUUIDPipe) id: string) {
+    const { data, mimeType } = await this.catalog.getPromotionImage(id);
+    return new StreamableFile(data, { type: mimeType, disposition: 'inline' });
   }
 }

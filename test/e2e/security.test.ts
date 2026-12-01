@@ -38,6 +38,8 @@ const MATRIX: [string, string, Role[] | 'ANY'][] = [
   ['post', '/catalog/promotions', ['ADMIN']],
   ['post', '/catalog/promotions/validate', ['CLIENT']],
   ['patch', `/catalog/promotions/${ID}`, ['ADMIN']],
+  ['put', `/catalog/promotions/${ID}/image`, ['ADMIN']],
+  ['delete', `/catalog/promotions/${ID}/image`, ['ADMIN']],
   ['post', '/catalog/weight-tiers', ['ADMIN']],
   ['patch', `/catalog/weight-tiers/${ID}`, ['ADMIN']],
   ['post', '/catalog/weight-restrictions', ['ADMIN']],

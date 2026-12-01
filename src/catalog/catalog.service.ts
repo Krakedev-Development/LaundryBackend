@@ -4,19 +4,26 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { currentWeekStart, effectiveMembershipStatus } from '../customers/membership.util';
 import { Prisma } from '../generated/prisma/client';
+import { detectImageMime } from '../kyc/image-type';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { promotionIsCurrent, promotionWindowWhere } from './promotion-window';
 import type {
   CreatePromotionDto,
+  PromotionImageCropsDto,
   CreateRewardDto,
   UpdatePromotionDto,
   UpdateRewardDto,
   ValidatePromotionDto,
 } from './dto/catalog.dto';
+
+export const MAX_PROMOTION_IMAGE_BYTES = 5 * 1024 * 1024;
 
 // Delegado mínimo común a los modelos de catálogo.
 interface CatalogDelegate {
@@ -53,7 +60,10 @@ const ORDER: Partial<Record<CatalogResource, object[]>> = {
 
 @Injectable()
 export class CatalogService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly notifications?: NotificationsService,
+  ) {}
 
   private delegate(resource: CatalogResource): CatalogDelegate {
     return this.prisma[resource] as unknown as CatalogDelegate;
@@ -266,6 +276,7 @@ export class CatalogService {
     const isStaff = user?.role === 'ADMIN' || user?.role === 'SUPERVISOR';
     if (isStaff) {
       const promos = await this.prisma.promotion.findMany({
+        omit: { imageData: true },
         orderBy: { createdAt: 'desc' },
       });
       const ids = promos.map((p) => p.id);
@@ -282,7 +293,7 @@ export class CatalogService {
           .map((u) => [u.promotionId!, u._count._all]),
       );
       return promos.map((p) => ({
-        ...p,
+        ...this.serializePromotion(p),
         usedCount: usedById.get(p.id) ?? 0,
         isPersonal: Boolean(p.customerId),
       }));
@@ -297,12 +308,12 @@ export class CatalogService {
           })
         : null;
 
-    const promos = await this.prisma.promotion.findMany({
+    const candidates = await this.prisma.promotion.findMany({
+      omit: { imageData: true },
       where: {
         active: true,
         AND: [
-          { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
-          { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
+          ...promotionWindowWhere(now),
           {
             OR: [
               { customerId: null },
@@ -313,6 +324,8 @@ export class CatalogService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    const timezone = await this.policyTimezone();
+    const promos = candidates.filter((p) => promotionIsCurrent(p, now, timezone));
     if (!promos.length) return [];
 
     const ids = promos.map((p) => p.id);
@@ -364,7 +377,7 @@ export class CatalogService {
         return true;
       })
       .map((p) => ({
-        ...p,
+        ...this.serializePromotion(p),
         usedCount: globalMap.get(p.id) ?? 0,
         isPersonal: Boolean(p.customerId),
       }));
@@ -378,15 +391,16 @@ export class CatalogService {
     if (!customer) throw new ForbiddenException('La cuenta no es de un cliente.');
 
     const code = dto.code.trim().toUpperCase();
-    const promo = await this.prisma.promotion.findUnique({ where: { code } });
+    const promo = await this.prisma.promotion.findUnique({
+      where: { code },
+      omit: { imageData: true },
+    });
     if (!promo || !promo.active || (promo.customerId && promo.customerId !== customer.id)) {
       throw new NotFoundException('La promoción no existe.');
     }
 
     const now = new Date();
-    const inWindow =
-      (!promo.validFrom || promo.validFrom <= now) &&
-      (!promo.validUntil || promo.validUntil >= now);
+    const inWindow = promotionIsCurrent(promo, now, await this.policyTimezone());
     if (!inWindow) {
       throw new UnprocessableEntityException('La promoción no está vigente.');
     }
@@ -463,6 +477,7 @@ export class CatalogService {
         maxUsesPerCustomer: promo.maxUsesPerCustomer,
         firstOrderOnly: promo.firstOrderOnly,
         isPersonal: Boolean(promo.customerId),
+        ...this.promoImageFields(promo),
       },
       estimatedDiscount,
     };
@@ -474,15 +489,44 @@ export class CatalogService {
     this.assertWindow(dto.validFrom, dto.validUntil);
     return this.prisma.$transaction(async (tx) => {
       const promo = await tx.promotion
-        .create({ data: this.clean({ ...dto }) as Prisma.PromotionCreateInput })
+        .create({
+          data: this.clean({ ...dto, imageCrops: this.cropsData(dto.imageCrops) }) as Prisma.PromotionCreateInput,
+          omit: { imageData: true },
+        })
         .catch((e) => this.mapUnique(e));
       await this.audit(tx, actor, 'promotion.created', promo.id);
-      return promo;
+      if (promo.active && !promo.customerId && this.notifications) {
+        const discountLabel =
+          promo.discountType === 'PERCENTAGE'
+            ? `${Number(promo.discountValue)}%`
+            : `$${Number(promo.discountValue).toFixed(2)}`;
+        const activeCustomers = await tx.customer.findMany({
+          where: { user: { status: 'ACTIVE' } },
+          select: { id: true },
+        });
+        const title = promo.name?.trim()
+          ? `Nueva promoción: ${promo.name.trim()}`
+          : `Nueva promoción: ${promo.code}`;
+        const body = `Usa el código ${promo.code} para obtener ${discountLabel} de descuento.`;
+        for (const c of activeCustomers) {
+          await this.notifications.notify(tx, c.id, {
+            category: 'PROMO',
+            title,
+            body,
+            data: { type: 'PROMO', promoCode: promo.code, promotionId: promo.id },
+            channelId: 'promotions',
+          });
+        }
+      }
+      return this.serializePromotion(promo);
     });
   }
 
   async updatePromotion(actor: AuthUser, id: string, dto: UpdatePromotionDto) {
-    const current = await this.prisma.promotion.findUnique({ where: { id } });
+    const current = await this.prisma.promotion.findUnique({
+      where: { id },
+      omit: { imageData: true },
+    });
     if (!current) throw new NotFoundException('La promoción no existe.');
     if (
       current.discountType === 'PERCENTAGE' &&
@@ -497,20 +541,141 @@ export class CatalogService {
     return this.prisma.$transaction(async (tx) => {
       const promo = await tx.promotion.update({
         where: { id },
-        data: this.clean({ ...dto }) as Prisma.PromotionUpdateInput,
+        data: this.clean({ ...dto, imageCrops: this.cropsData(dto.imageCrops) }) as Prisma.PromotionUpdateInput,
+        omit: { imageData: true },
       });
       await this.audit(tx, actor, 'promotion.updated', id);
-      return promo;
+      return this.serializePromotion(promo);
     });
   }
 
+  async uploadPromotionImage(
+    actor: AuthUser,
+    id: string,
+    file?: { buffer: Buffer },
+  ) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Adjunta la imagen en el campo "file".');
+    }
+    const mime = detectImageMime(file.buffer);
+    if (!mime) {
+      throw new BadRequestException(
+        'El archivo debe ser una imagen JPEG, PNG o WebP.',
+      );
+    }
+    const current = await this.prisma.promotion.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+    if (!current) throw new NotFoundException('La promoción no existe.');
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.promotion.update({
+        where: { id },
+        data: {
+          imageData: new Uint8Array(file.buffer),
+          imageMimeType: mime,
+          imageUpdatedAt: new Date(),
+        },
+        omit: { imageData: true },
+      });
+      await this.audit(tx, actor, 'promotion.image.updated', id);
+      return this.serializePromotion(updated);
+    });
+  }
+
+  async deletePromotionImage(actor: AuthUser, id: string) {
+    const current = await this.prisma.promotion.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+    if (!current) throw new NotFoundException('La promoción no existe.');
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.promotion.update({
+        where: { id },
+        data: {
+          imageData: null,
+          imageMimeType: null,
+          imageUpdatedAt: null,
+          // Sin imagen, los encuadres ya no aplican.
+          imageCrops: Prisma.DbNull,
+        },
+        omit: { imageData: true },
+      });
+      await this.audit(tx, actor, 'promotion.image.deleted', id);
+      return this.serializePromotion(updated);
+    });
+  }
+
+  async getPromotionImage(id: string) {
+    const promo = await this.prisma.promotion.findUnique({
+      where: { id },
+      select: { imageData: true, imageMimeType: true },
+    });
+    if (!promo?.imageData || !promo.imageMimeType) {
+      throw new NotFoundException('La promoción no tiene imagen cargada.');
+    }
+    return {
+      data: Buffer.from(promo.imageData),
+      mimeType: promo.imageMimeType,
+    };
+  }
+
+  private promoImageFields(promo: {
+    id: string;
+    imageMimeType?: string | null;
+    imageUpdatedAt?: Date | null;
+    updatedAt: Date;
+  }) {
+    const hasImage = Boolean(promo.imageMimeType);
+    const version = (promo.imageUpdatedAt ?? promo.updatedAt).getTime();
+    return {
+      hasImage,
+      imageUrl: hasImage
+        ? `/api/v1/catalog/promotions/${promo.id}/image?v=${version}`
+        : null,
+    };
+  }
+
+  private serializePromotion<
+    T extends {
+      id: string;
+      imageMimeType?: string | null;
+      imageUpdatedAt?: Date | null;
+      updatedAt: Date;
+      imageData?: unknown;
+    },
+  >(promo: T) {
+    const { imageData: _omit, imageMimeType: _mime, ...rest } = promo;
+    return {
+      ...rest,
+      ...this.promoImageFields(promo),
+    };
+  }
+
   // ---- Utilidades
+
+  private async policyTimezone() {
+    const policy = await this.prisma.businessPolicy.findFirst({
+      where: { active: true },
+      select: { timezone: true },
+    });
+    return policy?.timezone ?? 'UTC';
+  }
 
   private assertWindow(from?: Date, until?: Date) {
     if (from && until && from >= until)
       throw new BadRequestException(
         'La vigencia es inválida: validFrom debe ser anterior a validUntil.',
       );
+  }
+
+  // Encuadres como JSON plano; null los borra (DbNull) y undefined no los toca.
+  private cropsData(crops: PromotionImageCropsDto | null | undefined) {
+    if (crops === undefined) return undefined;
+    if (crops === null) return Prisma.DbNull;
+    return JSON.parse(JSON.stringify(crops)) as Prisma.InputJsonValue;
   }
 
   private clean(data: Record<string, unknown>) {

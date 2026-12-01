@@ -7,7 +7,11 @@ import { ConfiguredIoAdapter } from './tracking/configured-io.adapter';
 // Configuración HTTP compartida por el arranque real y las pruebas e2e.
 export function configureApp(app: INestApplication): void {
   const config = app.get(ConfigService);
-  app.use(helmet());
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    }),
+  );
   app.setGlobalPrefix('api/v1');
   app.useGlobalPipes(
     new TrimPipe(),

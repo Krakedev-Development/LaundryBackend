@@ -588,6 +588,12 @@ model Promotion {
   firstOrderOnly     Boolean      @default(false)
   customerId         String?      @db.Uuid
   customer           Customer?    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  imageData          Bytes?
+  imageMimeType      String?
+  imageUpdatedAt     DateTime?
+  /// Encuadre de la imagen en cada formato de la app: { banner?, card?, detail? }, cada uno
+  /// { zoom: 1..4, cx: 0..1, cy: 0..1 }. Sin encuadre, la app la centra (cover).
+  imageCrops         Json?
   active             Boolean      @default(true)
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt
