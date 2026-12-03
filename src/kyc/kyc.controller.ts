@@ -72,8 +72,11 @@ export class KycController {
 
   @Roles('ADMIN')
   @Get(':customerId')
-  detail(@Param('customerId', ParseUUIDPipe) customerId: string) {
-    return this.kyc.detail(customerId);
+  detail(
+    @CurrentUser() actor: AuthUser,
+    @Param('customerId', ParseUUIDPipe) customerId: string,
+  ) {
+    return this.kyc.detail(actor, customerId);
   }
 
   // Imagen de un documento; cada consulta queda auditada y nunca se guarda en caché.

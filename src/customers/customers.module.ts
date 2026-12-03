@@ -5,6 +5,7 @@ import {
   CustomersController,
   CustomersDirectoryController,
 } from './customers.controller';
+import { KycCrypto } from '../kyc/kyc-crypto';
 import { CustomersService } from './customers.service';
 
 @Module({
@@ -13,7 +14,7 @@ import { CustomersService } from './customers.service';
     forwardRef(() => NotificationsModule),
   ],
   controllers: [CustomersController, CustomersDirectoryController],
-  providers: [CustomersService],
-  exports: [CustomersService],
+  providers: [CustomersService, KycCrypto],
+  exports: [CustomersService, KycCrypto],
 })
 export class CustomersModule {}

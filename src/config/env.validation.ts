@@ -1,4 +1,5 @@
 import { plainToInstance } from 'class-transformer';
+import { parseKey } from '../kyc/kyc-crypto';
 import {
   IsIn,
   IsInt,
@@ -47,6 +48,13 @@ export class EnvironmentVariables {
   @IsOptional() @IsString() MAPBOX_ACCESS_TOKEN?: string;
   // OSRM de respaldo (opcional). Vacío en producción salvo que exista un OSRM propio.
   @IsOptional() @IsString() OSRM_URL?: string;
+
+  // Clave AES-256 de los documentos de verificación: 32 bytes en base64 o hexadecimal.
+  // Obligatoria en producción; sin ella, en desarrollo no se aceptan imágenes nuevas.
+  @ValidateIf((env: EnvironmentVariables) => env.NODE_ENV === 'production')
+  @IsString()
+  @IsNotEmpty()
+  KYC_ENCRYPTION_KEY?: string;
 }
 
 export function validateEnv(raw: Record<string, unknown>): EnvironmentVariables {
@@ -62,5 +70,9 @@ export function validateEnv(raw: Record<string, unknown>): EnvironmentVariables 
   }
   if (config.JWT_ACCESS_SECRET === config.JWT_REFRESH_SECRET)
     throw new Error('JWT_ACCESS_SECRET y JWT_REFRESH_SECRET deben ser distintos.');
+  if (config.KYC_ENCRYPTION_KEY?.trim() && !parseKey(config.KYC_ENCRYPTION_KEY))
+    throw new Error(
+      'KYC_ENCRYPTION_KEY debe tener 32 bytes en base64 (44 caracteres) o hexadecimal (64).',
+    );
   return config;
 }

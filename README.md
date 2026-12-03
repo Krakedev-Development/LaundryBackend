@@ -55,7 +55,13 @@ Pendiente: despacho avanzado (reasignación, zonas de chofer, ubicación en vivo
 - Autenticación: argon2, JWT con algoritmo fijo (HS256) y vida corta, refresh con rotación y detección de reuso; límites de intentos por IP y, en el inicio de sesión, por IP y cuenta.
 - Base de datos: el contenedor solo escucha en 127.0.0.1.
 - Entradas: lista blanca de campos, textos recortados antes de validar, claves de idempotencia acotadas, listados con tope.
-- Pendiente de decidir: cifrado en reposo de datos personales (documento KYC), política de bloqueo prolongado por intentos fallidos, y rotación de secretos.
+- Datos de verificación (KYC):
+  - Las imágenes y el número de cédula se cifran en reposo con AES-256-GCM, con la clave `KYC_ENCRYPTION_KEY`. Cada valor está ligado a su cliente, envío y tipo, así que no se puede copiar a otra fila.
+  - La clave es obligatoria en producción. En desarrollo, sin ella el backend arranca, pero rechaza imágenes nuevas con 503. Si la clave se pierde, los documentos cifrados no se pueden recuperar.
+  - Los datos guardados antes del cifrado se siguen leyendo; `pnpm db:kyc:encrypt --apply` los cifra (sin `--apply`, solo los cuenta).
+  - La cola y el directorio muestran la cédula enmascarada. Completa solo aparece en la ficha, y cada consulta queda auditada.
+- Retención de KYC: una tarea que corre cada seis horas borra las imágenes 90 días después de la revisión. Los envíos reemplazados y los borradores sin enviar se borran 90 días después de subidos. Un envío en revisión nunca se borra. Quedan el tipo, el tamaño, la huella, la fecha de eliminación y un registro de auditoría; la cédula se conserva cifrada.
+- Pendiente de decidir: política de bloqueo prolongado por intentos fallidos, y rotación de secretos.
 
 ## Pruebas
 

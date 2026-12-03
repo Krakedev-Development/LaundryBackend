@@ -303,6 +303,7 @@ model Customer {
   kycStatus          KycStatus       @default(NOT_SUBMITTED)
   kycRejectionReason String?
   kycDocumentType    String?
+  // Cifrado con AES-256-GCM ("v1:..."); los valores anteriores al cifrado siguen en claro.
   kycDocumentNumber  String?
   // Numero de envios de verificacion ya realizados (el primero y sus reenvios).
   kycSubmissions     Int             @default(0)
@@ -500,7 +501,11 @@ model KycDocument {
   mimeType   String
   sizeBytes  Int
   sha256     String
-  data       Bytes
+  // Imagen cifrada con AES-256-GCM (encrypted = true). Las filas anteriores al cifrado
+  // quedan en claro hasta correr `pnpm db:kyc:encrypt`. Null cuando se eliminó por retención.
+  data       Bytes?
+  encrypted  Boolean         @default(false)
+  purgedAt   DateTime?
   createdAt  DateTime        @default(now())
 
   @@unique([customerId, submission, type])

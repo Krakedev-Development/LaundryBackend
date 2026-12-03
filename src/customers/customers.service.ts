@@ -10,6 +10,7 @@ import {
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { Prisma } from '../generated/prisma/client';
 import { NotificationsService } from '../notifications/notifications.service';
+import { KycCrypto } from '../kyc/kyc-crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { staffCustomerWhere } from './staff-scope';
 import { WalletService } from '../wallet/wallet.service';
@@ -29,6 +30,7 @@ import {
 export class CustomersService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly kycCrypto: KycCrypto,
     @Inject(forwardRef(() => WalletService))
     private readonly wallet: WalletService,
     @Optional()
@@ -444,7 +446,8 @@ export class CustomersService {
         walletBalance: balanceByCustomer.get(c.id) ?? 0,
         pointsBalance: pointsByCustomer.get(c.id) ?? 0,
         kycDocumentType: c.kycDocumentType,
-        kycDocumentNumber: c.kycDocumentNumber,
+        // Enmascarada: el número completo solo se ve en la ficha de verificación.
+        kycDocumentNumber: this.kycCrypto.maskedCedula(c.id, c.kycDocumentNumber),
         kycRejectionReason: c.kycRejectionReason,
         kycReviewedAt: c.kycReviewedAt,
         addresses: c.addresses,
