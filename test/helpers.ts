@@ -17,6 +17,9 @@ function useTestEnvironment(): void {
   process.env.THROTTLE_TTL_SECONDS = '60';
   process.env.AUTH_THROTTLE_LIMIT = '100000';
   process.env.HANDOFF_HMAC_SECRET = randomBytes(32).toString('hex');
+  process.env.KYC_ENCRYPTION_KEY = randomBytes(32).toString('base64');
+  // La retención de KYC se prueba llamando a purge() directamente, sin temporizador.
+  process.env.KYC_RETENTION_JOB = 'off';
   process.env.JWT_ACCESS_SECRET = randomBytes(32).toString('hex');
   process.env.JWT_REFRESH_SECRET = randomBytes(32).toString('hex');
   process.env.JWT_ACCESS_TTL_SECONDS = '900';

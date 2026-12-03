@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
+  GoneException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -12,6 +13,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PolicyService } from '../policy/policy.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { isValidCedula } from './cedula';
+import { KycCrypto } from './kyc-crypto';
+import { KYC_RETENTION_DAYS } from './kyc-retention.service';
 import type { ReviewKycDto, SubmitKycDto } from './dto/kyc.dto';
 import { detectImageMime } from './image-type';
 
@@ -45,6 +48,7 @@ export class KycService {
     private readonly customers: CustomersService,
     private readonly notifications: NotificationsService,
     private readonly policies: PolicyService,
+    private readonly crypto: KycCrypto,
   ) {}
 
   private async maxResubmissions(): Promise<number> {
@@ -73,7 +77,7 @@ export class KycService {
     const editable = this.canSubmit(c, max);
     const uploaded = editable
       ? await this.prisma.kycDocument.findMany({
-          where: { customerId: c.id, submission: c.kycSubmissions + 1 },
+          where: { customerId: c.id, submission: c.kycSubmissions + 1, purgedAt: null },
           select: { type: true },
         })
       : [];
@@ -109,7 +113,9 @@ export class KycService {
       mimeType: mime,
       sizeBytes: file.buffer.length,
       sha256: createHash('sha256').update(file.buffer).digest('hex'),
-      data: new Uint8Array(file.buffer),
+      data: new Uint8Array(this.crypto.encryptDocument(c.id, submission, type, file.buffer)),
+      encrypted: true,
+      purgedAt: null,
     };
     await this.prisma.kycDocument.upsert({
       where: { customerId_submission_type: { customerId: c.id, submission, type } },
@@ -125,10 +131,11 @@ export class KycService {
     const max = await this.maxResubmissions();
     await this.prisma.$transaction(async (tx) => {
       const c = await this.customers.customerOf(user);
+      const documentNumber = this.crypto.encryptCedula(c.id, dto.documentNumber);
       if (!this.canSubmit(c, max))
         throw new ConflictException(this.blockedMessage(c.kycStatus));
       const docs = await tx.kycDocument.findMany({
-        where: { customerId: c.id, submission: c.kycSubmissions + 1 },
+        where: { customerId: c.id, submission: c.kycSubmissions + 1, purgedAt: null },
         select: { type: true },
       });
       const missing = KYC_DOCUMENT_TYPES.filter(
@@ -150,7 +157,7 @@ export class KycService {
           kycSubmissions: { increment: 1 },
           kycRejectionReason: null,
           kycDocumentType: 'CEDULA',
-          kycDocumentNumber: dto.documentNumber,
+          kycDocumentNumber: documentNumber,
           kycReviewedAt: null,
           kycReviewedById: null,
         },
@@ -169,16 +176,21 @@ export class KycService {
     const allowed = ['NOT_SUBMITTED', 'PENDING', 'APPROVED', 'REJECTED'];
     if (status && !allowed.includes(status))
       throw new BadRequestException('Estado desconocido.');
-    return this.prisma.customer.findMany({
+    const rows = await this.prisma.customer.findMany({
       where: { kycStatus: (status ?? 'PENDING') as 'PENDING' },
       orderBy: { updatedAt: 'asc' },
       take: 200,
       select: REVIEWABLE_CUSTOMER,
     });
+    // En la cola la cédula va enmascarada; completa solo en la ficha, que queda auditada.
+    return rows.map((c) => ({
+      ...c,
+      kycDocumentNumber: this.crypto.maskedCedula(c.id, c.kycDocumentNumber),
+    }));
   }
 
   // Ficha para revisar: datos del cliente y metadatos de las imágenes del último envío.
-  async detail(customerId: string) {
+  async detail(actor: AuthUser, customerId: string) {
     const c = await this.prisma.customer.findUnique({
       where: { id: customerId },
       select: REVIEWABLE_CUSTOMER,
@@ -187,9 +199,23 @@ export class KycService {
       throw new NotFoundException('Verificación no encontrada.');
     const documents = await this.prisma.kycDocument.findMany({
       where: { customerId, submission: c.kycSubmissions },
-      select: { type: true, mimeType: true, sizeBytes: true, createdAt: true },
+      select: { type: true, mimeType: true, sizeBytes: true, createdAt: true, purgedAt: true },
     });
-    return { ...c, documents };
+    await this.prisma.auditLog.create({
+      data: {
+        actorId: actor.id,
+        actorRole: actor.role,
+        action: 'KYC_DETAIL_VIEWED',
+        entity: 'Customer',
+        entityId: customerId,
+      },
+    });
+    return {
+      ...c,
+      kycDocumentNumber: this.crypto.cedula(c.id, c.kycDocumentNumber),
+      retentionDays: KYC_RETENTION_DAYS,
+      documents,
+    };
   }
 
   async document(actor: AuthUser, customerId: string, type: KycDocumentType) {
@@ -209,6 +235,14 @@ export class KycService {
         })
       : null;
     if (!doc) throw new NotFoundException('Documento no encontrado.');
+    if (doc.purgedAt || !doc.data)
+      throw new GoneException(
+        `La imagen se eliminó al cumplirse el plazo de retención de ${KYC_RETENTION_DAYS} días.`,
+      );
+    const stored = Buffer.from(doc.data);
+    const data = doc.encrypted
+      ? this.crypto.decryptDocument(customerId, doc.submission, doc.type, stored)
+      : stored;
     await this.prisma.auditLog.create({
       data: {
         actorId: actor.id,
@@ -219,7 +253,7 @@ export class KycService {
         reason: type,
       },
     });
-    return { data: Buffer.from(doc.data), mimeType: doc.mimeType };
+    return { data, mimeType: doc.mimeType };
   }
 
   async review(actor: AuthUser, customerId: string, dto: ReviewKycDto) {

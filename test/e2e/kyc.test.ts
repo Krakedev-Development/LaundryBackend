@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
+import { KycRetentionService } from '../../src/kyc/kyc-retention.service';
 import { bearer, bootApp, type TestApp } from '../helpers';
 import { api, buildWorld, FULL_POLICY, type World } from '../world';
 
@@ -177,9 +178,12 @@ describe('revisión del administrador', () => {
     const row = queue.body.find((x: { id: string }) => x.id === c.customerId);
     assert.ok(row);
     assert.equal(row.user.email, 'revisar@test.local');
-    assert.equal(row.kycDocumentNumber, CEDULA);
+    // En la cola, enmascarada; completa en la ficha.
+    assert.equal(row.kycDocumentNumber, '******5675');
 
     const detail = await get(w.admin, `/kyc/${c.customerId}`).expect(200);
+    assert.equal(detail.body.kycDocumentNumber, CEDULA);
+    assert.equal(detail.body.retentionDays, 90);
     assert.deepEqual(
       detail.body.documents.map((d: { type: string }) => d.type).sort(),
       ['ID_BACK', 'ID_FRONT', 'SELFIE'],
@@ -329,5 +333,164 @@ describe('directorio de clientes y membresía', () => {
     const pending = await w.newPendingClient('pendiente-plan@test.local');
     await t.http.put(`${api}/customers/me/membership`).set(bearer(pending.token))
       .send({ planId: plan.id }).expect(403);
+  });
+});
+
+describe('cifrado en reposo', () => {
+  it('las imágenes y la cédula se guardan cifradas y el administrador las ve en claro', async () => {
+    const c = await w.newPendingClient('cifrado@test.local');
+    const selfie = jpeg();
+    await upload(c.token, 'SELFIE', selfie).expect(200);
+    await upload(c.token, 'ID_FRONT').expect(200);
+    await upload(c.token, 'ID_BACK').expect(200);
+    await post(c.token, '/kyc/me/submit', { documentNumber: CEDULA }).expect(201);
+
+    const doc = await t.prisma.kycDocument.findFirstOrThrow({
+      where: { customerId: c.customerId, type: 'SELFIE' },
+    });
+    const stored = Buffer.from(doc.data!);
+    assert.equal(doc.encrypted, true);
+    assert.equal(stored.includes(selfie.subarray(4, 64)), false);
+    assert.equal(stored[0], 1);
+    assert.equal(stored.length, selfie.length + 29);
+
+    const customer = await t.prisma.customer.findUniqueOrThrow({ where: { id: c.customerId } });
+    assert.match(customer.kycDocumentNumber!, /^v1:/);
+    assert.equal(customer.kycDocumentNumber!.includes(CEDULA), false);
+
+    const img = await get(w.admin, `/kyc/${c.customerId}/documents/SELFIE`).expect(200);
+    assert.ok(Buffer.compare(img.body, selfie) === 0);
+    await get(w.admin, `/kyc/${c.customerId}`).expect(200);
+    assert.equal(
+      await t.prisma.auditLog.count({ where: { action: 'KYC_DETAIL_VIEWED', entityId: c.customerId } }),
+      1,
+    );
+  });
+
+  it('el directorio de clientes muestra la cédula enmascarada', async () => {
+    const c = await submitted('directorio.cifrado@test.local');
+    await post(w.admin, `/kyc/${c.customerId}/review`, { approve: true }).expect(201);
+    const res = await get(w.admin, '/customers').expect(200);
+    const rows: { id: string; kycDocumentNumber: string | null }[] = res.body.data ?? res.body;
+    const listed = rows.find((x) => x.id === c.customerId);
+    assert.ok(listed);
+    assert.equal(listed.kycDocumentNumber, '******5675');
+  });
+
+  it('los datos guardados antes del cifrado se siguen leyendo', async () => {
+    const c = await submitted('legado@test.local');
+    const plain = jpeg();
+    await t.prisma.kycDocument.updateMany({
+      where: { customerId: c.customerId, type: 'ID_BACK' },
+      data: { data: new Uint8Array(plain), encrypted: false },
+    });
+    await t.prisma.customer.update({
+      where: { id: c.customerId },
+      data: { kycDocumentNumber: CEDULA },
+    });
+    const img = await get(w.admin, `/kyc/${c.customerId}/documents/ID_BACK`).expect(200);
+    assert.ok(Buffer.compare(img.body, plain) === 0);
+    const detail = await get(w.admin, `/kyc/${c.customerId}`).expect(200);
+    assert.equal(detail.body.kycDocumentNumber, CEDULA);
+  });
+});
+
+describe('retención de 90 días', () => {
+  const DAY = 86_400_000;
+  const daysAgo = (n: number) => new Date(Date.now() - n * DAY);
+  const purge = () => t.app.get(KycRetentionService).purge();
+  const docsOf = (customerId: string) =>
+    t.prisma.kycDocument.findMany({
+      where: { customerId },
+      orderBy: [{ submission: 'asc' }, { type: 'asc' }],
+    });
+
+  it('borra las imágenes 90 días después de la revisión y deja constancia', async () => {
+    const old = await submitted('revisado.viejo@test.local');
+    const recent = await submitted('revisado.reciente@test.local');
+    await post(w.admin, `/kyc/${old.customerId}/review`, { approve: true }).expect(201);
+    await post(w.admin, `/kyc/${recent.customerId}/review`, { approve: true }).expect(201);
+    await t.prisma.customer.update({ where: { id: old.customerId }, data: { kycReviewedAt: daysAgo(91) } });
+    await t.prisma.customer.update({ where: { id: recent.customerId }, data: { kycReviewedAt: daysAgo(89) } });
+
+    await purge();
+
+    for (const d of await docsOf(old.customerId)) {
+      assert.equal(d.data, null);
+      assert.ok(d.purgedAt);
+      assert.ok(d.sha256);
+    }
+    for (const d of await docsOf(recent.customerId)) assert.ok(d.data);
+
+    const gone = await get(w.admin, `/kyc/${old.customerId}/documents/SELFIE`).expect(410);
+    assert.match(gone.body.message, /retención de 90 días/);
+    const detail = await get(w.admin, `/kyc/${old.customerId}`).expect(200);
+    assert.ok(detail.body.documents.every((d: { purgedAt: string | null }) => d.purgedAt));
+    // La cédula se conserva (cifrada).
+    assert.equal(detail.body.kycDocumentNumber, CEDULA);
+    const audit = await t.prisma.auditLog.findFirstOrThrow({
+      where: { action: 'KYC_DOCUMENTS_PURGED', entityId: old.customerId },
+    });
+    assert.equal(audit.actorId, null);
+    // Una segunda corrida no vuelve a registrar nada.
+    await purge();
+    assert.equal(
+      await t.prisma.auditLog.count({
+        where: { action: 'KYC_DOCUMENTS_PURGED', entityId: old.customerId },
+      }),
+      1,
+    );
+  });
+
+  it('nunca borra un envío en revisión, aunque sea antiguo', async () => {
+    const c = await submitted('pendiente.viejo@test.local');
+    await t.prisma.kycDocument.updateMany({
+      where: { customerId: c.customerId },
+      data: { createdAt: daysAgo(200) },
+    });
+    await purge();
+    for (const d of await docsOf(c.customerId)) assert.ok(d.data);
+  });
+
+  it('borra borradores abandonados; el cliente debe volver a subirlos', async () => {
+    const c = await submitted('reenvio.viejo@test.local');
+    await post(w.admin, `/kyc/${c.customerId}/review`, { approve: false, reason: 'Borrosa' }).expect(201);
+    // Borrador del reenvío, abandonado hace más de 90 días.
+    await uploadAll(c.token);
+    await t.prisma.kycDocument.updateMany({
+      where: { customerId: c.customerId },
+      data: { createdAt: daysAgo(95) },
+    });
+    await t.prisma.customer.update({ where: { id: c.customerId }, data: { kycReviewedAt: daysAgo(10) } });
+
+    await purge();
+
+    const docs = await docsOf(c.customerId);
+    // Envío 1: rechazado hace 10 días, se conserva. Envío 2 (borrador viejo): se borra.
+    assert.ok(docs.filter((d) => d.submission === 1).every((d) => d.data));
+    assert.ok(docs.filter((d) => d.submission === 2).every((d) => d.purgedAt && !d.data));
+    assert.deepEqual((await get(c.token, '/kyc/me')).body.uploaded, []);
+    await post(c.token, '/kyc/me/submit', { documentNumber: CEDULA }).expect(400);
+    // Al subir de nuevo, la imagen vuelve a estar disponible.
+    await uploadAll(c.token);
+    await post(c.token, '/kyc/me/submit', { documentNumber: CEDULA }).expect(201);
+    const resubmitted = (await docsOf(c.customerId)).filter((d) => d.submission === 2);
+    assert.ok(resubmitted.every((d) => d.data && !d.purgedAt));
+  });
+
+  it('borra el envío anterior a un reenvío a los 90 días de subido', async () => {
+    const c = await submitted('reemplazado@test.local');
+    await post(w.admin, `/kyc/${c.customerId}/review`, { approve: false, reason: 'Borrosa' }).expect(201);
+    await uploadAll(c.token);
+    await post(c.token, '/kyc/me/submit', { documentNumber: CEDULA }).expect(201);
+    await t.prisma.kycDocument.updateMany({
+      where: { customerId: c.customerId, submission: 1 },
+      data: { createdAt: daysAgo(91) },
+    });
+    await purge();
+    const docs = await docsOf(c.customerId);
+    assert.ok(docs.filter((d) => d.submission === 1).every((d) => d.purgedAt));
+    // El envío 2 está en revisión: se conserva.
+    assert.ok(docs.filter((d) => d.submission === 2).every((d) => d.data));
   });
 });
