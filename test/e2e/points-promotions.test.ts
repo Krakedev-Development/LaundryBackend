@@ -228,6 +228,9 @@ describe('puntos y promociones reales', () => {
     ).body;
     const personalCode = approvedCoupon.generatedPromoCode as string;
     assert.ok(personalCode.startsWith('CANJE-'));
+    const myRedemptions = async () => (await t.http.get(`${api}/redemptions`).set(as(c.token)).expect(200)).body;
+    assert.equal((await myRedemptions()).find((r: { id: string }) => r.id === red2.id).couponStatus, 'AVAILABLE');
+    await t.http.post(`${api}/redemptions/${red2.id}/review`).set(as(w.admin)).send({ approve: true }).expect(409);
 
     // Otro cliente no puede validar ni usar ese cupón personal (404).
     await t.http
@@ -257,6 +260,7 @@ describe('puntos y promociones reales', () => {
         .expect(201)
     ).body;
     assert.equal(ord.discount, '4');
+    assert.equal((await myRedemptions()).find((r: { id: string }) => r.id === red2.id).couponStatus, 'USED');
 
     // Al tener maxUses: 1, un segundo intento con el cupón personal falla (422).
     await t.http
@@ -264,6 +268,25 @@ describe('puntos y promociones reales', () => {
       .set(as(c.token))
       .send({ code: personalCode, subtotal: 10 })
       .expect(422);
+
+    // Otro canje de la misma recompensa tiene su propio código y no hereda el uso anterior.
+    const second = (await t.http.post(`${api}/points/redeem`).set(as(c.token)).send({ rewardId: couponReward.id }).expect(201)).body;
+    const secondApproved = (await t.http.post(`${api}/redemptions/${second.id}/review`).set(as(w.admin)).send({ approve: true }).expect(201)).body;
+    assert.notEqual(secondApproved.generatedPromoCode, personalCode);
+    const history = await myRedemptions();
+    assert.equal(history.find((r: { id: string }) => r.id === red2.id).generatedPromoCode, personalCode);
+    assert.equal(history.find((r: { id: string }) => r.id === second.id).couponStatus, 'AVAILABLE');
+    await t.http.post(`${api}/catalog/promotions/validate`).set(as(c.token)).send({ code: secondApproved.generatedPromoCode, subtotal: 10 }).expect(201);
+    const otherHistory = (await t.http.get(`${api}/redemptions`).set(as(other.token)).expect(200)).body;
+    assert.ok(!otherHistory.some((r: { id: string }) => r.id === red2.id));
+
+    // La disponibilidad de lectura respeta la misma exclusión de órdenes canceladas.
+    await t.prisma.order.update({ where: { id: ord.id }, data: { status: 'CANCELLED' } });
+    assert.equal((await myRedemptions()).find((r: { id: string }) => r.id === red2.id).couponStatus, 'AVAILABLE');
+    await t.prisma.promotion.update({ where: { id: approvedCoupon.generatedPromotionId }, data: { active: false } });
+    assert.equal((await myRedemptions()).find((r: { id: string }) => r.id === red2.id).couponStatus, 'UNAVAILABLE');
+    await t.prisma.promotion.update({ where: { id: approvedCoupon.generatedPromotionId }, data: { active: true, validUntil: new Date(Date.now() - 86400000) } });
+    assert.equal((await myRedemptions()).find((r: { id: string }) => r.id === red2.id).couponStatus, 'EXPIRED');
   });
 });
 

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { promotionIsCurrent } from '../catalog/promotion-window';
 import {
   BadRequestException,
   ConflictException,
@@ -118,10 +119,36 @@ export class PointsService {
         take: 200,
       });
     const customer = await this.customers.customerOf(user);
-    return this.prisma.rewardRedemption.findMany({
+    const rows = await this.prisma.rewardRedemption.findMany({
       where: { customerId: customer.id, ...(parsed ? { status: parsed } : {}) },
       include: { reward: { select: { title: true, fulfillmentType: true } } },
       orderBy: { createdAt: 'desc' },
+    });
+    const ids = rows.flatMap((r) => r.generatedPromotionId ? [r.generatedPromotionId] : []);
+    if (!ids.length) return rows;
+    const [promotions, policy] = await Promise.all([
+      this.prisma.promotion.findMany({
+        where: { id: { in: ids }, customerId: customer.id },
+        select: { id: true, active: true, validFrom: true, validUntil: true,
+          maxUses: true, maxUsesPerCustomer: true,
+          _count: { select: { orders: { where: { status: { not: 'CANCELLED' } } } } },
+        },
+      }),
+      this.prisma.businessPolicy.findFirst({ where: { active: true }, select: { timezone: true } }),
+    ]);
+    const byId = new Map(promotions.map((p) => [p.id, p]));
+    const now = new Date();
+    const timezone = policy?.timezone ?? 'America/Guayaquil';
+    return rows.map((r) => {
+      if (!r.generatedPromoCode) return r;
+      const p = r.generatedPromotionId ? byId.get(r.generatedPromotionId) : undefined;
+      // Estado de lectura: no altera el canje, los usos ni las reglas de cancelación.
+      const used = p && ((p.maxUses != null && p._count.orders >= p.maxUses) ||
+        (p.maxUsesPerCustomer != null && p._count.orders >= p.maxUsesPerCustomer));
+      const expired = p && !promotionIsCurrent({ validFrom: null, validUntil: p.validUntil }, now, timezone);
+      const couponStatus = used ? 'USED' : expired ? 'EXPIRED' :
+        p?.active && promotionIsCurrent(p, now, timezone) ? 'AVAILABLE' : 'UNAVAILABLE';
+      return { ...r, couponStatus, couponValidUntil: p?.validUntil ?? null };
     });
   }
 

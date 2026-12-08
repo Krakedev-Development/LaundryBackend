@@ -69,6 +69,15 @@ Pendiente: despacho avanzado (reasignación, zonas de chofer, ubicación en vivo
 
 ## Convenciones
 
+Para dividir las franjas largas de una sede existente: `pnpm db:slots:split <facilityId>`.
+Toma los horarios y cupos de sus plantillas activas de recogida, los divide en intervalos
+de hasta dos horas y conserva el total de cupos diarios por tramo. Configura recogida,
+entrega a domicilio y retiro en sede, y genera los próximos 28 días con el generador
+habitual. No utiliza semillas ni crea sedes. Guarda un respaldo en `.tmp/slot-backups`;
+si encuentra reservas, pedidos vinculados o solapamientos con otros horarios, cancela
+la operación completa. Las franjas pasadas se conservan. Repetir el comando después
+de la conversión no duplica los intervalos.
+
 - Todas las rutas exigen sesión salvo las marcadas con `@Public()`; los roles se declaran con `@Roles(...)`.
 - Montos en `Decimal`; fechas en UTC, con la zona operativa tomada de la política.
 - Los pedidos congelan precios y versión de política al crearse; toda mutación incrementa `Order.version`.
