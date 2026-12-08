@@ -22,6 +22,7 @@
     "db:bootstrap": "ts-node --transpile-only prisma/bootstrap.ts",
     "db:seed:catalog": "ts-node --transpile-only prisma/seed-catalog.ts",
     "db:seed:slots": "ts-node --transpile-only prisma/seed-slots.ts",
+    "db:slots:split": "ts-node --transpile-only prisma/split-slot-intervals.ts",
     "db:cleanup:test": "ts-node --transpile-only prisma/cleanup-test-accounts.ts",
     "db:kyc:encrypt": "ts-node --transpile-only prisma/encrypt-kyc.ts",
     "test:build": "tsc -p tsconfig.test.json",
