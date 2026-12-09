@@ -1,13 +1,18 @@
+import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
   IsIn,
+  IsInt,
   IsNotEmpty,
+  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
   MaxLength,
+  Min,
+  ValidateNested,
 } from 'class-validator';
 
 export class CreateIncidentDto {
@@ -25,4 +30,22 @@ export class CreateIncidentDto {
 export class SetIncidentStatusDto {
   @IsIn(['IN_REVIEW', 'RESOLVED', 'CLOSED']) status: 'IN_REVIEW' | 'RESOLVED' | 'CLOSED';
   @IsOptional() @IsString() @MaxLength(1000) resolution?: string;
+}
+
+export class IncidentItemChangeDto {
+  @IsUUID() orderItemId: string;
+  @IsInt() @Min(0) newQuantity: number;
+}
+
+export class ApplyIncidentAdjustmentDto {
+  @IsInt() @Min(1) expectedVersion: number;
+  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) discountAmount?: number;
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => IncidentItemChangeDto)
+  itemChanges?: IncidentItemChangeDto[];
+  @IsOptional() @IsArray() @IsUUID('4', { each: true }) removeExtraIds?: string[];
+  @IsString() @IsNotEmpty() @MaxLength(300) internalReason: string;
+  @IsString() @IsNotEmpty() @MaxLength(300) customerMessage: string;
 }

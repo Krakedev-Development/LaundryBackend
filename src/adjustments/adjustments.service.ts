@@ -223,7 +223,11 @@ export class AdjustmentsService {
     });
     const weightApproved = approved.some((a) => a.type === 'WEIGHT_ADJUSTMENT');
     const others = approved
-      .filter((a) => a.type !== 'WEIGHT_ADJUSTMENT')
+      .filter(
+        (a) =>
+          a.type !== 'WEIGHT_ADJUSTMENT' &&
+          (weightApproved || a.type !== 'INCIDENT_DISCOUNT'),
+      )
       .reduce((s, a) => s.add(a.amountDifference), new D(0));
 
     let data: Prisma.OrderUpdateInput;
