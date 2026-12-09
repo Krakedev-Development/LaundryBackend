@@ -106,3 +106,19 @@ export class ListOrdersQuery {
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page?: number;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) pageSize?: number;
 }
+
+export class UploadTransferProofDto {
+  @IsOptional() @IsString() @MaxLength(80) referenceNumber?: string;
+}
+
+export class ListTransferProofsQuery {
+  @IsOptional()
+  @IsIn(['PENDING_REVIEW', 'APPROVED', 'REJECTED'])
+  status?: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED';
+}
+
+export class ReviewTransferProofDto extends VersionedDto {
+  @IsIn(['APPROVE', 'REJECT']) decision: 'APPROVE' | 'REJECT';
+  @IsOptional() @IsString() @MaxLength(300) note?: string;
+  @IsOptional() @IsString() @MaxLength(300) rejectionReason?: string;
+}

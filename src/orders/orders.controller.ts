@@ -3,13 +3,18 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Headers,
   Param,
   ParseUUIDPipe,
   Post,
   Put,
   Query,
+  StreamableFile,
+  UploadedFile,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import {
   CurrentUser,
   Roles,
@@ -22,13 +27,16 @@ import {
   CreateOrderDto,
   FailedPickupDto,
   ListOrdersQuery,
+  ListTransferProofsQuery,
   RescheduleOrderDto,
+  ReviewTransferProofDto,
   ScheduleInboundDto,
   ScheduleOutboundDto,
   TransitionDto,
+  UploadTransferProofDto,
   VersionedDto,
 } from './dto/orders.dto';
-import { OrdersService } from './orders.service';
+import { MAX_TRANSFER_PROOF_BYTES, OrdersService } from './orders.service';
 
 @Controller('orders')
 export class OrdersController {
@@ -53,6 +61,15 @@ export class OrdersController {
   @Get()
   list(@CurrentUser() user: AuthUser, @Query() query: ListOrdersQuery) {
     return this.orders.list(user, query);
+  }
+
+  @Roles('ADMIN', 'SUPERVISOR')
+  @Get('transfer-proofs')
+  listTransferProofs(
+    @CurrentUser() user: AuthUser,
+    @Query() query: ListTransferProofsQuery,
+  ) {
+    return this.orders.listTransferProofs(user, query);
   }
 
   @Get(':id')
@@ -185,6 +202,57 @@ export class OrdersController {
     @Body() dto: ConfirmPaymentDto,
   ) {
     return this.orders.confirmPayment(user, id, dto);
+  }
+
+  @Roles('CLIENT')
+  @Put(':id/transfer-proof')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: MAX_TRANSFER_PROOF_BYTES, files: 1 },
+    }),
+  )
+  uploadTransferProof(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFile() file: { buffer: Buffer } | undefined,
+    @Body() dto: UploadTransferProofDto,
+  ) {
+    return this.orders.uploadTransferProof(user, id, file, dto?.referenceNumber);
+  }
+
+  @Get(':id/transfer-proofs')
+  listOrderTransferProofs(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.orders.listOrderTransferProofs(user, id);
+  }
+
+  @Get(':id/transfer-proofs/:proofId/image')
+  @Header('Cache-Control', 'no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async transferProofImage(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('proofId', ParseUUIDPipe) proofId: string,
+  ) {
+    const { data, mimeType } = await this.orders.getTransferProofImage(
+      user,
+      id,
+      proofId,
+    );
+    return new StreamableFile(data, { type: mimeType, disposition: 'inline' });
+  }
+
+  @Roles('ADMIN', 'SUPERVISOR')
+  @Post(':id/transfer-proofs/:proofId/review')
+  reviewTransferProof(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('proofId', ParseUUIDPipe) proofId: string,
+    @Body() dto: ReviewTransferProofDto,
+  ) {
+    return this.orders.reviewTransferProof(user, id, proofId, dto);
   }
 
   @Roles('ADMIN', 'SUPERVISOR')
