@@ -4,10 +4,11 @@ import { nowIn } from '../common/time';
 import type { Prisma } from '../generated/prisma/client';
 import { PolicyService } from '../policy/policy.service';
 import { PrismaService } from '../prisma/prisma.service';
-import type { ReportQueryDto } from './dto/reports.dto';
+import type { LiveQueryDto, ReportQueryDto } from './dto/reports.dto';
 import {
   PLANT_STATUSES,
   resolveRange,
+  stageOf,
   summarize,
   type LegRow,
   type ReportRange,
@@ -16,6 +17,11 @@ import {
 const NO_FACILITY = '00000000-0000-0000-0000-000000000000';
 const MAX_EXPORT_ROWS = 5000;
 const READY = ['READY_FOR_DELIVERY', 'READY_FOR_PICKUP'];
+// Fuera del ciclo operativo: ya entregadas, cerradas o canceladas.
+const FINISHED = ['DELIVERED', 'COMPLETED', 'CANCELLED'] as const;
+const DRIVER_STATUSES = ['AVAILABLE', 'ON_SERVICE', 'BREAK', 'OFFLINE'] as const;
+const QUEUE_PREVIEW = 3;
+const RECENT_EVENTS = 5;
 const OPEN_LEG = ['PENDING', 'SCHEDULED', 'AWAITING_HANDOFF', 'IN_PROGRESS'] as const;
 
 const legSelect = {
@@ -170,6 +176,158 @@ export class ReportsService {
         chargesPending: { count: charges._count, amount: Number(charges._sum.amount ?? 0) },
       },
       byFacility: facilityId ? [] : await this.byFacility(orders),
+    };
+  }
+
+  // Estado operativo actual. No depende de un rango de fechas: lo único con fecha es la carga
+  // del día, que usa el día calendario de la zona horaria de la política.
+  async live(actor: AuthUser, query: LiveQueryDto) {
+    const facilityId = this.facilityFor(actor, query.facilityId);
+    const timezone = (await this.policy.getActive())?.timezone ?? 'America/Guayaquil';
+    const todayDate = nowIn(timezone).date;
+    const today = resolveRange(timezone, todayDate, todayDate);
+    if (typeof today === 'string') throw new BadRequestException(today);
+    const scope: Prisma.OrderWhereInput = facilityId ? { facilityId } : {};
+
+    const queue = async (status: 'CONFIRMED' | 'READY_FOR_DELIVERY') => {
+      const where: Prisma.OrderWhereInput = { ...scope, status };
+      const [count, first] = await Promise.all([
+        this.prisma.order.count({ where }),
+        this.prisma.order.findMany({
+          where,
+          orderBy: { createdAt: 'asc' },
+          take: QUEUE_PREVIEW,
+          select: { id: true, number: true },
+        }),
+      ]);
+      return { count, first };
+    };
+
+    const [byStatus, pickupQueue, deliveryQueue, facilities, arrivals, fleet, events] =
+      await Promise.all([
+        this.prisma.order.groupBy({
+          by: ['status'],
+          where: { ...scope, status: { notIn: [...FINISHED] } },
+          _count: { _all: true },
+        }),
+        queue('CONFIRMED'),
+        queue('READY_FOR_DELIVERY'),
+        this.prisma.facility.findMany({
+          where: facilityId ? { id: facilityId } : {},
+          select: { id: true, name: true, active: true, dailyCapacity: true },
+          orderBy: { name: 'asc' },
+        }),
+        // Solicitudes recibidas en planta hoy, con su último peso registrado.
+        this.prisma.orderEvent.findMany({
+          where: {
+            status: 'AT_FACILITY',
+            createdAt: { gte: today.start, lt: today.end },
+            order: scope,
+          },
+          select: {
+            orderId: true,
+            order: {
+              select: {
+                facilityId: true,
+                weights: { select: { weightGrams: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+              },
+            },
+          },
+        }),
+        this.prisma.driver.groupBy({
+          by: ['status'],
+          where: facilityId ? { facilityId } : {},
+          _count: { _all: true },
+        }),
+        this.prisma.orderEvent.findMany({
+          where: { order: scope },
+          orderBy: { createdAt: 'desc' },
+          take: RECENT_EVENTS,
+          select: {
+            id: true,
+            status: true,
+            title: true,
+            description: true,
+            actorId: true,
+            actorRole: true,
+            createdAt: true,
+            order: { select: { id: true, number: true, facility: { select: { name: true } } } },
+          },
+        }),
+      ]);
+
+    // Una solicitud cuenta una sola vez aunque haya entrado a planta más de una vez hoy.
+    const received = new Map<string, { facilityId: string; grams: number | null }>();
+    for (const a of arrivals)
+      received.set(a.orderId, {
+        facilityId: a.order.facilityId,
+        grams: a.order.weights[0]?.weightGrams ?? null,
+      });
+
+    const stages: Record<string, number> = {};
+    const statuses: Record<string, number> = {};
+    for (const g of byStatus) {
+      statuses[g.status] = g._count._all;
+      const stage = stageOf(g.status);
+      stages[stage] = (stages[stage] ?? 0) + g._count._all;
+    }
+
+    const driverCounts = Object.fromEntries(DRIVER_STATUSES.map((s) => [s, 0])) as Record<
+      (typeof DRIVER_STATUSES)[number],
+      number
+    >;
+    for (const g of fleet) driverCounts[g.status] = g._count._all;
+
+    const actorIds = [...new Set(events.map((e) => e.actorId).filter((id): id is string => !!id))];
+    const actors = actorIds.length
+      ? await this.prisma.user.findMany({
+          where: { id: { in: actorIds } },
+          select: { id: true, name: true },
+        })
+      : [];
+    const actorName = new Map(actors.map((a) => [a.id, a.name]));
+
+    return {
+      facilityId,
+      generatedAt: new Date().toISOString(),
+      timezone,
+      date: todayDate,
+      open: {
+        byStage: stages,
+        byStatus: statuses,
+        queues: { pickup: pickupQueue, delivery: deliveryQueue },
+      },
+      // Capacidad en kg; la carga es el peso de lo recibido en planta hoy.
+      facilities: facilities.map((f) => {
+        const mine = [...received.values()].filter((r) => r.facilityId === f.id);
+        const weighed = mine.filter((r) => r.grams !== null);
+        return {
+          facilityId: f.id,
+          name: f.name,
+          active: f.active,
+          capacityKg: f.dailyCapacity,
+          receivedOrders: mine.length,
+          unweighedOrders: mine.length - weighed.length,
+          receivedKg:
+            Math.round((weighed.reduce((acc, r) => acc + (r.grams ?? 0), 0) / 1000) * 100) / 100,
+        };
+      }),
+      fleet: {
+        total: Object.values(driverCounts).reduce((a, b) => a + b, 0),
+        byStatus: driverCounts,
+      },
+      recent: events.map((e) => ({
+        id: e.id,
+        at: e.createdAt.toISOString(),
+        status: e.status,
+        title: e.title,
+        description: e.description,
+        orderId: e.order.id,
+        orderNumber: e.order.number,
+        facilityName: e.order.facility.name,
+        actorName: e.actorId ? (actorName.get(e.actorId) ?? null) : null,
+        actorRole: e.actorRole,
+      })),
     };
   }
 
