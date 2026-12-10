@@ -32,11 +32,14 @@ import type {
   CreateOrderDto,
   FailedPickupDto,
   ListOrdersQuery,
+  ListTransferProofsQuery,
   RescheduleOrderDto,
+  ReviewTransferProofDto,
   ScheduleInboundDto,
   ScheduleOutboundDto,
   TransitionDto,
 } from './dto/orders.dto';
+import { detectImageMime } from '../kyc/image-type';
 import { $Enums } from '../generated/prisma/client';
 import {
   CLIENT_CANCELLABLE,
@@ -60,6 +63,22 @@ import { MapboxDirectionsService } from '../tracking/mapbox-directions.service';
 
 const D = Prisma.Decimal;
 type Tx = Prisma.TransactionClient;
+export const MAX_TRANSFER_PROOF_BYTES = 6 * 1024 * 1024;
+
+const TRANSFER_PROOF_SELECT = {
+  id: true,
+  orderId: true,
+  customerId: true,
+  amount: true,
+  referenceNumber: true,
+  status: true,
+  mimeType: true,
+  sizeBytes: true,
+  rejectionReason: true,
+  reviewedById: true,
+  reviewedAt: true,
+  createdAt: true,
+} satisfies Prisma.TransferProofSelect;
 
 const ORDER_INCLUDE = {
   items: {
@@ -75,6 +94,7 @@ const ORDER_INCLUDE = {
   },
   legs: { include: { slot: true, driver: { select: { userId: true } } }, orderBy: { kind: 'asc' } },
   events: { orderBy: { createdAt: 'asc' } },
+  transferProofs: { select: TRANSFER_PROOF_SELECT, orderBy: { createdAt: 'desc' } },
   weightTier: { select: { id: true, name: true } },
   facility: { select: { id: true, name: true, address: true } },
   customer: {
@@ -1293,6 +1313,295 @@ export class OrdersService {
     });
     if (confirmedOrder.status !== order.status) this.notifyOrderRealtimeStatus(confirmedOrder);
     return this.view(confirmedOrder);
+  }
+
+  // ---- Comprobantes de transferencia
+
+  async uploadTransferProof(
+    user: AuthUser,
+    id: string,
+    file?: { buffer: Buffer },
+    referenceNumber?: string,
+  ) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Adjunta la imagen del comprobante de transferencia.');
+    }
+    if (file.buffer.length > MAX_TRANSFER_PROOF_BYTES) {
+      throw new BadRequestException('El comprobante supera el tamaño máximo de 6 MB.');
+    }
+    const mimeType = detectImageMime(file.buffer);
+    if (!mimeType) {
+      throw new BadRequestException('Formato de imagen no válido. Usa JPEG, PNG o WebP.');
+    }
+
+    const order = await this.loadOrder(id);
+    this.assertCanView(user, order);
+    if (user.role !== 'CLIENT') {
+      throw new ForbiddenException('Solo el cliente puede subir su comprobante.');
+    }
+    if (['CANCELLED', 'COMPLETED'].includes(order.status)) {
+      throw new ConflictException('El pedido ya no admite comprobantes de pago.');
+    }
+
+    const ref = referenceNumber?.trim() || null;
+    const created = await this.prisma.$transaction(async (tx) => {
+      const outstanding = new D(order.total).sub(await this.paidAmount(tx, id));
+      if (outstanding.lte(0)) {
+        throw new ConflictException('El pedido no tiene saldo pendiente por pagar.');
+      }
+
+      const proof = await tx.transferProof.create({
+        data: {
+          orderId: id,
+          customerId: order.customerId,
+          amount: outstanding,
+          referenceNumber: ref,
+          status: 'PENDING_REVIEW',
+          data: new Uint8Array(file.buffer),
+          mimeType,
+          sizeBytes: file.buffer.length,
+        },
+        select: TRANSFER_PROOF_SELECT,
+      });
+
+      if (order.paymentMethodKind !== 'TRANSFER') {
+        await tx.order.update({
+          where: { id },
+          data: { paymentMethodKind: 'TRANSFER' },
+        });
+      }
+
+      await tx.orderEvent.create({
+        data: {
+          orderId: id,
+          status: order.status,
+          title: 'Comprobante de transferencia enviado',
+          description: ref
+            ? `Monto $${outstanding.toFixed(2)} · Ref. ${ref}`
+            : `Monto $${outstanding.toFixed(2)}`,
+          actorId: user.id,
+          actorRole: user.role,
+        },
+      });
+
+      const staffUsers = await tx.user.findMany({
+        where: {
+          status: 'ACTIVE',
+          OR: [
+            { role: 'ADMIN' },
+            { role: 'SUPERVISOR', facilityId: order.facilityId },
+          ],
+        },
+        select: { id: true },
+      });
+      for (const staff of staffUsers) {
+        await this.notifications.notifyUser(tx, staff.id, {
+          orderId: id,
+          category: 'PAYMENT',
+          title: `Comprobante de transferencia · Pedido #${order.number}`,
+          body: `${order.customer.user.name} subió un comprobante por $${outstanding.toFixed(2)}.`,
+          data: { type: 'TRANSFER_PROOF', orderId: id, proofId: proof.id },
+        });
+      }
+
+      return proof;
+    });
+
+    await this.notifyStatusChangedById(id);
+    return created;
+  }
+
+  async listTransferProofs(user: AuthUser, q: ListTransferProofsQuery) {
+    if (user.role !== 'ADMIN' && user.role !== 'SUPERVISOR') {
+      throw new ForbiddenException('Solo el personal revisa comprobantes.');
+    }
+    const where: Prisma.TransferProofWhereInput = {
+      ...(q.status ? { status: q.status } : {}),
+      ...(user.role === 'SUPERVISOR'
+        ? { order: { facilityId: user.facilityId ?? '00000000-0000-0000-0000-000000000000' } }
+        : {}),
+    };
+    return this.prisma.transferProof.findMany({
+      where,
+      select: {
+        ...TRANSFER_PROOF_SELECT,
+        order: {
+          select: {
+            id: true,
+            number: true,
+            status: true,
+            version: true,
+            total: true,
+            paymentStatus: true,
+            facilityId: true,
+            facility: { select: { id: true, name: true } },
+            customer: {
+              select: {
+                id: true,
+                user: { select: { name: true, email: true, phone: true } },
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ createdAt: 'desc' }],
+      take: 200,
+    });
+  }
+
+  async listOrderTransferProofs(user: AuthUser, id: string) {
+    await this.forUser(user, id);
+    return this.prisma.transferProof.findMany({
+      where: { orderId: id },
+      select: TRANSFER_PROOF_SELECT,
+      orderBy: [{ createdAt: 'desc' }],
+    });
+  }
+
+  async getTransferProofImage(user: AuthUser, id: string, proofId: string) {
+    await this.forUser(user, id);
+    const proof = await this.prisma.transferProof.findFirst({
+      where: { id: proofId, orderId: id },
+      select: { data: true, mimeType: true },
+    });
+    if (!proof) throw new NotFoundException('El comprobante no existe.');
+    return { data: Buffer.from(proof.data), mimeType: proof.mimeType };
+  }
+
+  async reviewTransferProof(
+    user: AuthUser,
+    id: string,
+    proofId: string,
+    dto: ReviewTransferProofDto,
+  ) {
+    const order = await this.loadOrder(id);
+    this.assertCanView(user, order);
+    if (user.role !== 'ADMIN' && user.role !== 'SUPERVISOR') {
+      throw new ForbiddenException('Solo el personal verifica comprobantes.');
+    }
+    this.assertVersion(order, dto.expectedVersion);
+
+    const proof = await this.prisma.transferProof.findFirst({
+      where: { id: proofId, orderId: id },
+      select: TRANSFER_PROOF_SELECT,
+    });
+    if (!proof) throw new NotFoundException('El comprobante no existe.');
+    if (proof.status !== 'PENDING_REVIEW') {
+      throw new ConflictException('Este comprobante ya fue revisado.');
+    }
+
+    if (dto.decision === 'REJECT') {
+      const reason = dto.rejectionReason?.trim() || dto.note?.trim();
+      if (!reason) {
+        throw new BadRequestException('Indica el motivo del rechazo del comprobante.');
+      }
+      const rejectedOrder = await this.prisma.$transaction(async (tx) => {
+        const { count } = await tx.transferProof.updateMany({
+          where: { id: proofId, status: 'PENDING_REVIEW' },
+          data: {
+            status: 'REJECTED',
+            rejectionReason: reason,
+            reviewedById: user.id,
+            reviewedAt: new Date(),
+          },
+        });
+        if (!count) throw new ConflictException('El comprobante ya fue revisado.');
+
+        await this.bump(tx, order, user, `Comprobante rechazado: ${reason}`);
+        await this.notifications.notify(tx, order.customerId, {
+          orderId: id,
+          category: 'PAYMENT',
+          title: `Comprobante rechazado · Pedido #${order.number}`,
+          body: `Motivo: ${reason}. Por favor sube un nuevo comprobante.`,
+          data: { type: 'TRANSFER_REJECTED', orderId: id, proofId },
+        });
+        await tx.auditLog.create({
+          data: {
+            actorId: user.id,
+            actorRole: user.role,
+            action: 'TRANSFER_PROOF_REJECTED',
+            entity: 'TransferProof',
+            entityId: proofId,
+            reason,
+          },
+        });
+        return this.loadOrder(id, tx);
+      });
+      this.notifyOrderRealtimeStatus(rejectedOrder);
+      return this.view(rejectedOrder);
+    }
+
+    const note = dto.note?.trim() || 'Transferencia verificada por administración';
+    const difference = order.status !== 'PAYMENT_PENDING';
+    if (difference && (order.paymentStatus !== 'PENDING' || ['CANCELLED', 'COMPLETED'].includes(order.status))) {
+      throw new ConflictException('El pedido no tiene un pago pendiente por confirmar.');
+    }
+
+    const approvedOrder = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.transferProof.updateMany({
+        where: { id: proofId, status: 'PENDING_REVIEW' },
+        data: {
+          status: 'APPROVED',
+          reviewedById: user.id,
+          reviewedAt: new Date(),
+        },
+      });
+      if (!count) throw new ConflictException('El comprobante ya fue revisado.');
+
+      await this.wallet.lockCustomer(tx, order.customerId);
+      const outstanding = new D(order.total).sub(await this.paidAmount(tx, id));
+      if (difference && outstanding.lte(0)) {
+        throw new ConflictException('El pedido no tiene saldo pendiente.');
+      }
+      if (outstanding.gt(0)) {
+        await this.wallet.post(tx, {
+          customerId: order.customerId,
+          orderId: id,
+          type: 'CREDIT',
+          amount: outstanding,
+          reference: `ORDER:${order.number}:TRANSFER_PROOF:${proofId}`,
+          description: note,
+          idempotencyKey: `order-manual-credit:${id}:v${order.version}`,
+        });
+        await this.wallet.post(tx, {
+          customerId: order.customerId,
+          orderId: id,
+          type: 'DEBIT',
+          amount: outstanding.neg(),
+          reference: `ORDER:${order.number}`,
+          description: 'Pago del pedido (transferencia verificada)',
+          idempotencyKey: `order-payment:${id}:v${order.version}`,
+        });
+      }
+      if (difference) await this.bump(tx, order, user, `Pago de diferencia confirmado: ${note}`);
+      else await this.applyTransition(tx, order, 'CONFIRMED', user, note);
+
+      await tx.order.update({
+        where: { id },
+        data: { paymentStatus: 'PAID', paymentMethodKind: 'TRANSFER' },
+      });
+      await this.notifications.notify(tx, order.customerId, {
+        orderId: id,
+        category: 'PAYMENT',
+        title: `Transferencia aprobada · Pedido #${order.number}`,
+        body: 'Tu pago por transferencia fue verificado correctamente.',
+        data: { type: 'TRANSFER_APPROVED', orderId: id, proofId },
+      });
+      await tx.auditLog.create({
+        data: {
+          actorId: user.id,
+          actorRole: user.role,
+          action: 'TRANSFER_PROOF_APPROVED',
+          entity: 'TransferProof',
+          entityId: proofId,
+          reason: note,
+          after: { orderId: id, amount: outstanding.toString() },
+        },
+      });
+      return this.loadOrder(id, tx);
+    });
+    this.notifyOrderRealtimeStatus(approvedOrder);
+    return this.view(approvedOrder);
   }
 
   // Cierra el pedido entregado. Requiere que no quede saldo por cobrar.

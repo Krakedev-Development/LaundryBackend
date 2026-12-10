@@ -1,6 +1,6 @@
 import { Controller, Get, Query } from '@nestjs/common';
 import { CurrentUser, Roles, type AuthUser } from '../common/decorators/auth.decorators';
-import { ReportQueryDto } from './dto/reports.dto';
+import { LiveQueryDto, ReportQueryDto } from './dto/reports.dto';
 import { ReportsService } from './reports.service';
 
 @Roles('ADMIN', 'SUPERVISOR')
@@ -11,6 +11,12 @@ export class ReportsController {
   @Get('summary')
   summary(@CurrentUser() actor: AuthUser, @Query() query: ReportQueryDto) {
     return this.reports.summary(actor, query);
+  }
+
+  // Estado operativo en este momento (ciclo, colas, carga del día, flota y últimos eventos).
+  @Get('live')
+  live(@CurrentUser() actor: AuthUser, @Query() query: LiveQueryDto) {
+    return this.reports.live(actor, query);
   }
 
   @Get('orders')

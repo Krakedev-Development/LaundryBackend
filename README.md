@@ -43,6 +43,10 @@ Fase 5: KYC, puntos, incidencias, chat y notificaciones.
 - Incidencias (`/incidents`): cualquier participante reporta; chofer o personal pueden retener el pedido (estado `INCIDENT`, el flujo se pausa) y al resolverla vuelve al estado previo. Ciclo OPEN, IN_REVIEW, RESOLVED, CLOSED.
 - Chat (`/orders/:id/messages`): hilo por pedido entre cliente, chofer asignado y personal de la sede; se cierra con el pedido.
 - Notificaciones (`/notifications`): avisos al cliente por hitos del pedido, KYC, canjes, incidencias y mensajes.
+- Reportes (`/reports`, ADMIN y SUPERVISOR; el supervisor solo ve su sede y recibe 403 si pide otra). Solo lectura, sin migraciones:
+  - `GET /reports/summary?from&to&facilityId`: volumen, puntualidad, ingresos, planta, incidencias y clientes del rango. Los días son del calendario en la zona horaria de la política; sin fechas, los últimos 30 (máximo 366).
+  - `GET /reports/orders?from&to&facilityId`: una fila por solicitud del rango, para exportar (tope de 5000).
+  - `GET /reports/live?facilityId`: estado en este momento, sin rango de fechas. Solicitudes abiertas por etapa y por estado (sin las entregadas, cerradas ni canceladas), las colas sin chofer (confirmadas y listas para entrega), kilos recibidos hoy por sede frente a su capacidad diaria (`null` si no está configurada; solo suma lo ya pesado y cuenta aparte lo pendiente), flota por estado tal como lo guarda el servidor, y los últimos 5 eventos de solicitudes con su responsable.
 - Todo cuerpo de petición se recorta antes de validar (excepto contraseñas).
 
 Pendiente: despacho avanzado (reasignación, zonas de chofer, ubicación en vivo), cambio de franja con regla de corte, proveedor de pagos y almacenamiento, capacidad diaria de la sede, y un barrido de seguridad previo a conectar los frontends.
