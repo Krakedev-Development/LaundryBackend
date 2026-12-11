@@ -162,7 +162,7 @@ export class OrdersController {
   }
 
   // El cliente reprograma la recogida o la entrega mientras el tramo no haya iniciado.
-  @Roles('CLIENT')
+  @Roles('CLIENT', 'ADMIN', 'SUPERVISOR')
   @Put(':id/reschedule')
   reschedule(
     @CurrentUser() user: AuthUser,

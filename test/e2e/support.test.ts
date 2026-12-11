@@ -56,6 +56,23 @@ describe('puntos y canjes', () => {
     await publish();
   });
 
+  it('configura los dólares, valida la base y conserva ambos valores en la versión del pedido', async () => {
+    for (const invalid of [0, -1, null, 0.001]) await post(w.admin, '/policy', { ...FULL_POLICY, pointsPerCurrencyUnit: 10, pointsCurrencyAmount: invalid }).expect(400);
+    const configured = await publish({ pointsPerCurrencyUnit: 10, pointsCurrencyAmount: 5 });
+    assert.equal(Number(configured.body.pointsCurrencyAmount), 5);
+    const c = await w.newClient('points.amount@test.local');
+    assert.equal(Number((await get(c.token, '/policy')).body.pointsCurrencyAmount), 5);
+    await w.credit(c.customerId, 100);
+    const id = await w.order(c);
+    const order = await t.prisma.order.findUniqueOrThrow({ where: { id } });
+    await post(c.token, `/orders/${id}/pay`, { expectedVersion: 1 }).expect(201);
+    await publish({ pointsPerCurrencyUnit: 100, pointsCurrencyAmount: 2 });
+    await t.prisma.order.update({ where: { id }, data: { status: 'DELIVERED' } });
+    await post(w.admin, `/orders/${id}/complete`, { expectedVersion: await w.version(id) }).expect(201);
+    assert.equal((await get(c.token, '/points')).body.balance, order.total.mul(10).div(5).floor().toNumber());
+    await publish();
+  });
+
   it('sin tasa configurada no se acumulan puntos', async () => {
     const c = await w.newClient('nopoints@test.local');
     await w.credit(c.customerId, 100);

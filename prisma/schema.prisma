@@ -475,6 +475,7 @@ model BusinessPolicy {
   pricePerPound           Decimal? @db.Decimal(12, 4)
   // Minutos antes de la franja a partir de los cuales ya no se permite cambiar o cancelar sin cargo.
   cutoffMinutes           Int?
+    requireRescheduleExpiredSlots Boolean @default(true)
   lateCancellationFee     Decimal? @db.Decimal(12, 2)
   noShowFee               Decimal? @db.Decimal(12, 2)
   failedPickupFee         Decimal? @db.Decimal(12, 2)
@@ -488,6 +489,7 @@ model BusinessPolicy {
   handoffMaxAttempts      Int?
   handoffTtlMinutes       Int?
   pointsPerCurrencyUnit   Decimal? @db.Decimal(8, 2)
+  pointsCurrencyAmount    Decimal  @default(1) @db.Decimal(12, 2)
   walletTopUpMin          Decimal? @db.Decimal(12, 2)
   walletTopUpMax          Decimal? @db.Decimal(12, 2)
 
