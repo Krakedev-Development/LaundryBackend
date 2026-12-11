@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { loyaltyPoints } from './loyalty-calculation';
 import { promotionIsCurrent } from '../catalog/promotion-window';
 import {
   BadRequestException,
@@ -44,10 +45,10 @@ export class PointsService {
       where: { version: order.policyVersion },
     });
     const rate = policy?.pointsPerCurrencyUnit;
-    if (!rate) return 0;
+    if (!policy || !rate) return 0;
     if (await tx.pointsLedgerEntry.count({ where: { orderId: order.id, reason: 'ORDER_COMPLETED' } }))
       return 0;
-    const points = Math.floor(order.total.mul(rate).toNumber());
+    const points = loyaltyPoints(order.total, rate, policy.pointsCurrencyAmount);
     if (points <= 0) return 0;
     await tx.pointsLedgerEntry.create({
       data: {

@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { zonedToUtc } from '../common/time';
+import { expiredScheduledLegs, slotHasEnded } from './expired-slots';
 import {
   Prisma,
   type BusinessPolicy,
@@ -505,7 +506,16 @@ export class OrdersService {
     // Lo pagado y el saldo: la app muestra cuánto falta pagar (p. ej. tras un ajuste de precio).
     const paid = await this.paidAmount(this.prisma, id);
     const due = D.max(new D(order.total).sub(paid), 0);
-    return { ...this.view(order), amountPaid: paid.toString(), amountDue: due.toString() };
+    const policy = await this.policies.requireActive();
+    const expiredLegs = ['CANCELLED', 'COMPLETED', 'DELIVERED'].includes(order.status)
+      ? [] : expiredScheduledLegs(order.legs, policy.timezone);
+    return {
+      ...this.view(order), amountPaid: paid.toString(), amountDue: due.toString(),
+      scheduling: {
+        requiresReschedule: policy.requireRescheduleExpiredSlots && expiredLegs.length > 0,
+        expiredLegs, timezone: policy.timezone, cutoffMinutes: policy.cutoffMinutes,
+      },
+    };
   }
 
   // ------------------------------------------------------------------ Transiciones
@@ -1007,7 +1017,8 @@ export class OrdersService {
         where: { id: inbound.id },
         data: { slotId: slot.id, scheduledDate: slot.date, status: 'SCHEDULED' },
       });
-      if (deliveryTooEarly && outbound) {
+      if (deliveryTooEarly && outbound && !(policy.requireRescheduleExpiredSlots
+        && outbound.slot && slotHasEnded(outbound.slot, policy.timezone))) {
         const reservations = await tx.slotReservation.findMany({
           where: { legId: outbound.id, active: true },
         });
@@ -1059,7 +1070,8 @@ export class OrdersService {
   async reschedule(user: AuthUser, id: string, dto: RescheduleOrderDto) {
     const order = await this.loadOrder(id);
     this.assertCanView(user, order);
-    if (user.role !== 'CLIENT') throw new ForbiddenException('Solo el cliente reprograma su pedido.');
+    if (!['CLIENT', 'ADMIN', 'SUPERVISOR'].includes(user.role))
+      throw new ForbiddenException('Tu rol no puede reprogramar el pedido.');
     this.assertVersion(order, dto.expectedVersion);
 
     const isInbound = dto.leg === 'INBOUND';
@@ -1081,7 +1093,14 @@ export class OrdersService {
 
     const policy = await this.policies.requireActive();
     const cutoff = await this.policies.requireParam('cutoffMinutes', policy);
-    if (leg.slot && this.isPastCutoff(leg.slot, cutoff, policy))
+    const expired = !!leg.slot && slotHasEnded(leg.slot, policy.timezone);
+    if (user.role !== 'CLIENT' && !expired)
+      throw new ForbiddenException('La sede solo puede sustituir una franja vencida desde esta acción.');
+    if (user.role !== 'CLIENT' && dto.addressId)
+      throw new BadRequestException('Esta acción conserva la dirección del cliente.');
+    if (expired && dto.slotId === leg.slotId)
+      throw new UnprocessableEntityException('Elige una nueva franja: el horario actual ya terminó.');
+    if (leg.slot && !expired && this.isPastCutoff(leg.slot, cutoff, policy))
       throw new UnprocessableEntityException(
         `Faltan menos de ${cutoff} minutos para la franja actual; ya no puede reprogramarse.`,
       );
@@ -1158,7 +1177,10 @@ export class OrdersService {
             : {}),
         },
       });
-      if (deliveryTooEarly && outbound) {
+      // Mantener la entrega vencida hasta sustituirla evita perder la obligación de reprogramar
+      // al cambiar primero la recogida. Su reserva se libera al elegir la nueva entrega.
+      if (deliveryTooEarly && outbound && !(policy.requireRescheduleExpiredSlots
+        && outbound.slot && slotHasEnded(outbound.slot, policy.timezone))) {
         await releaseLeg(outbound.id);
         await tx.fulfillmentLeg.update({
           where: { id: outbound.id },
@@ -1189,6 +1211,14 @@ export class OrdersService {
           after: { status: nextStatus, slotId: slot.id, driverId: unassign ? null : leg.driverId },
         },
       });
+      if (user.role !== 'CLIENT') {
+        await this.notifications.notify(tx, order.customerId, {
+          orderId: id, category: 'ORDER_STATUS',
+          title: isInbound ? 'Recogida reprogramada' : 'Entrega reprogramada',
+          body: `La sede actualizó el horario. ${details}`,
+          data: { type: 'ORDER_RESCHEDULED', orderId: id, leg: dto.leg, slotId: slot.id },
+        });
+      }
       return this.loadOrder(id, tx);
     });
     // Avisa también al chofer liberado: ya no figura en el pedido, pero debe quitarlo de su lista.
@@ -1252,7 +1282,7 @@ export class OrdersService {
       return this.loadOrder(id, tx);
     });
     if (paidOrder.status !== order.status) this.notifyOrderRealtimeStatus(paidOrder);
-    return this.view(paidOrder);
+    return this.get(user, id);
   }
 
   // Confirmación manual del personal (transferencia o pago fuera de la app). El dinero externo
@@ -1264,6 +1294,22 @@ export class OrdersService {
     if (user.role !== 'ADMIN' && user.role !== 'SUPERVISOR')
       throw new ForbiddenException('Solo el personal confirma pagos manuales.');
     this.assertVersion(order, dto.expectedVersion);
+    // Una confirmación con comprobante debe revisar la evidencia y registrar el pago juntos.
+    const pendingProofs = await this.prisma.transferProof.findMany({
+      where: { orderId: id, status: 'PENDING_REVIEW' },
+      select: { id: true },
+      take: 2,
+    });
+    if (pendingProofs.length > 1) {
+      throw new ConflictException('Hay varios comprobantes pendientes. Selecciona el comprobante correcto en Verificación de transferencias.');
+    }
+    if (pendingProofs.length === 1) {
+      return this.reviewTransferProof(user, id, pendingProofs[0].id, {
+        expectedVersion: dto.expectedVersion,
+        decision: 'APPROVE',
+        note: dto.note,
+      });
+    }
     // Pago inicial pendiente, o diferencia por un precio final mayor (pago por transferencia).
     const difference = order.status !== 'PAYMENT_PENDING';
     if (difference && (order.paymentStatus !== 'PENDING' || ['CANCELLED', 'COMPLETED'].includes(order.status)))
@@ -1312,7 +1358,7 @@ export class OrdersService {
       return this.loadOrder(id, tx);
     });
     if (confirmedOrder.status !== order.status) this.notifyOrderRealtimeStatus(confirmedOrder);
-    return this.view(confirmedOrder);
+    return this.get(user, id);
   }
 
   // ---- Comprobantes de transferencia
@@ -1528,12 +1574,15 @@ export class OrdersService {
         return this.loadOrder(id, tx);
       });
       this.notifyOrderRealtimeStatus(rejectedOrder);
-      return this.view(rejectedOrder);
+      return this.get(user, id);
     }
 
     const note = dto.note?.trim() || 'Transferencia verificada por administración';
     const difference = order.status !== 'PAYMENT_PENDING';
-    if (difference && (order.paymentStatus !== 'PENDING' || ['CANCELLED', 'COMPLETED'].includes(order.status))) {
+    // Compatibilidad con confirmaciones manuales anteriores que dejaron la evidencia pendiente.
+    const paymentAlreadyConfirmed = order.paymentStatus === 'PAID'
+      && order.paymentMethodKind === 'TRANSFER' && order.status !== 'CANCELLED';
+    if (!paymentAlreadyConfirmed && difference && (order.paymentStatus !== 'PENDING' || ['CANCELLED', 'COMPLETED'].includes(order.status))) {
       throw new ConflictException('El pedido no tiene un pago pendiente por confirmar.');
     }
 
@@ -1550,10 +1599,22 @@ export class OrdersService {
 
       await this.wallet.lockCustomer(tx, order.customerId);
       const outstanding = new D(order.total).sub(await this.paidAmount(tx, id));
-      if (difference && outstanding.lte(0)) {
+      if (paymentAlreadyConfirmed) {
+        const confirmation = await tx.auditLog.findFirst({
+          where: {
+            entity: 'Order', entityId: id, action: 'ORDER_PAYMENT_CONFIRMED',
+            createdAt: { gte: proof.createdAt },
+            after: { path: ['amount'], equals: proof.amount.toString() },
+          },
+          select: { id: true },
+        });
+        if (!confirmation || !outstanding.eq(0)) {
+          throw new ConflictException('No se puede vincular el comprobante a un pago manual confirmado y saldado.');
+        }
+      } else if (difference && outstanding.lte(0)) {
         throw new ConflictException('El pedido no tiene saldo pendiente.');
       }
-      if (outstanding.gt(0)) {
+      if (!paymentAlreadyConfirmed && outstanding.gt(0)) {
         await this.wallet.post(tx, {
           customerId: order.customerId,
           orderId: id,
@@ -1573,7 +1634,8 @@ export class OrdersService {
           idempotencyKey: `order-payment:${id}:v${order.version}`,
         });
       }
-      if (difference) await this.bump(tx, order, user, `Pago de diferencia confirmado: ${note}`);
+      if (paymentAlreadyConfirmed) await this.bump(tx, order, user, `Comprobante de pago ya confirmado verificado: ${note}`);
+      else if (difference) await this.bump(tx, order, user, `Pago de diferencia confirmado: ${note}`);
       else await this.applyTransition(tx, order, 'CONFIRMED', user, note);
 
       await tx.order.update({
@@ -1595,13 +1657,13 @@ export class OrdersService {
           entity: 'TransferProof',
           entityId: proofId,
           reason: note,
-          after: { orderId: id, amount: outstanding.toString() },
+          after: { orderId: id, amount: outstanding.toString(), paymentAlreadyConfirmed },
         },
       });
       return this.loadOrder(id, tx);
     });
     this.notifyOrderRealtimeStatus(approvedOrder);
-    return this.view(approvedOrder);
+    return this.get(user, id);
   }
 
   // Cierra el pedido entregado. Requiere que no quede saldo por cobrar.
@@ -1657,6 +1719,23 @@ export class OrdersService {
   ) {
     if (!findTransition(order.status, to, order.mode, order.pricingModel))
       throw new ConflictException(`No se permite pasar de ${order.status} a ${to}.`);
+    const startsPickup = ['PICKUP_ASSIGNED', 'HEADING_TO_PICKUP'].includes(to);
+    const startsDelivery = ['DELIVERY_ASSIGNED', 'OUT_FOR_DELIVERY'].includes(to)
+      || (to === 'DELIVERED' && order.mode === 'HOME_STORE');
+    if (startsPickup || startsDelivery) {
+      const policy = await tx.businessPolicy.findFirstOrThrow({ where: { active: true } });
+      if (policy.requireRescheduleExpiredSlots) {
+        const legs = await tx.fulfillmentLeg.findMany({ where: { orderId: order.id }, include: { slot: true } });
+        const expired = expiredScheduledLegs(legs, policy.timezone)
+          .filter(kind => startsPickup || kind === 'OUTBOUND');
+        if (expired.length) {
+          throw new UnprocessableEntityException({
+            message: 'La franja programada ya terminó. Reprograma el horario antes de asignar o iniciar el servicio. El pago confirmado se conserva.',
+            code: 'SCHEDULE_EXPIRED', expiredLegs: expired,
+          });
+        }
+      }
+    }
     const { count } = await tx.order.updateMany({
       where: { id: order.id, version: order.version, status: order.status },
       data: { status: to, version: { increment: 1 } },

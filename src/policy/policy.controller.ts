@@ -28,11 +28,13 @@ export class PolicyController {
       deliveryFee: policy.deliveryFee,
       pricePerPound: policy.pricePerPound,
       cutoffMinutes: policy.cutoffMinutes,
+      requireRescheduleExpiredSlots: policy.requireRescheduleExpiredSlots,
       lateCancellationFee: policy.lateCancellationFee,
       noShowFee: policy.noShowFee,
       failedPickupFee: policy.failedPickupFee,
       requireStorePickupSlot: policy.requireStorePickupSlot,
       pointsPerCurrencyUnit: policy.pointsPerCurrencyUnit,
+      pointsCurrencyAmount: policy.pointsCurrencyAmount,
       walletTopUpMin: policy.walletTopUpMin,
       walletTopUpMax: policy.walletTopUpMax,
     };
