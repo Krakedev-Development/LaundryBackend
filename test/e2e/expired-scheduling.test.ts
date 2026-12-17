@@ -46,7 +46,7 @@ it('conserva el pago, bloquea por entrega vencida y permite a la sede sustituirl
   assert.equal((await assign(id)).status, 201);
 });
 
-it('el cliente sustituye la recogida vencida respetando cupos, versión y anticipo del nuevo horario', async () => {
+it('la recogida vencida la sustituye supervisión; el cliente no altera cupos ni versión', async () => {
   const c = await w.newClient('expired-pickup@test.local');
   const id = await w.order(c);
   const inbound = await t.prisma.fulfillmentLeg.findFirstOrThrow({ where: { orderId: id, kind: 'INBOUND' } });
@@ -54,19 +54,23 @@ it('el cliente sustituye la recogida vencida respetando cupos, versión y antici
   await pay(id);
   assert.equal((await assign(id)).status, 422);
   const slot = await w.slot('DRIVER_PICKUP', 1);
+  const version = await w.version(id);
+  assert.equal((await replace(c.token, id, 'INBOUND', slot)).status, 403);
+  assert.equal(await w.version(id), version);
+  assert.equal((await t.prisma.timeSlot.findUniqueOrThrow({ where: { id: slot } })).reservedCount, 0);
   await t.prisma.timeSlot.update({ where: { id: slot }, data: { reservedCount: 1 } });
-  assert.equal((await replace(c.token, id, 'INBOUND', slot)).status, 409);
+  assert.equal((await replace(w.supervisor, id, 'INBOUND', slot)).status, 409);
   await t.prisma.timeSlot.update({ where: { id: slot }, data: { reservedCount: 0 } });
-  assert.equal((await replace(c.token, id, 'INBOUND', slot, 999)).status, 409);
-  assert.equal((await replace(c.token, id, 'INBOUND', inbound.slotId!)).status, 422);
+  assert.equal((await replace(w.supervisor, id, 'INBOUND', slot, 999)).status, 409);
+  assert.equal((await replace(w.supervisor, id, 'INBOUND', inbound.slotId!)).status, 422);
   await publish({ cutoffMinutes: 100000000 });
-  assert.equal((await replace(c.token, id, 'INBOUND', slot)).status, 422);
+  assert.equal((await replace(w.supervisor, id, 'INBOUND', slot)).status, 422);
   await publish();
-  assert.equal((await replace(c.token, id, 'INBOUND', slot)).status, 200);
+  assert.equal((await replace(w.supervisor, id, 'INBOUND', slot)).status, 200);
   assert.equal((await assign(id)).status, 201);
   // Aun sin vencer, el corte sigue bloqueando cambios de último momento.
   await publish({ cutoffMinutes: 100000000 });
-  assert.equal((await replace(c.token, id, 'INBOUND', await w.slot('DRIVER_PICKUP'))).status, 422);
+  assert.equal((await replace(w.supervisor, id, 'INBOUND', await w.slot('DRIVER_PICKUP'))).status, 403);
   await publish();
 });
 
@@ -79,7 +83,7 @@ it('revalida al iniciar y permite registrar la llegada de un traslado ya iniciad
   await expire(inbound.slotId!);
   const move = async (to: string) => post(w.driverToken, `/orders/${id}/transitions`, { to, expectedVersion: await w.version(id) });
   assert.equal((await move('HEADING_TO_PICKUP')).status, 422);
-  const replaced = await replace(c.token, id, 'INBOUND', await w.slot('DRIVER_PICKUP'));
+  const replaced = await replace(w.supervisor, id, 'INBOUND', await w.slot('DRIVER_PICKUP'));
   assert.equal(replaced.status, 200);
   assert.equal(replaced.body.status, 'CONFIRMED');
   assert.equal(replaced.body.legs.find((l: { kind: string }) => l.kind === 'INBOUND').driverId, null);
@@ -157,7 +161,9 @@ it('el retiro en sede exige sustituir su franja vencida antes de verificar la en
     type: 'FACILITY_TO_CUSTOMER', code, expectedVersion: await w.version(id),
   });
   assert.equal((await verify()).status, 422);
-  assert.equal((await replace(c.token, id, 'OUTBOUND', await w.slot('FACILITY_PICKUP'))).status, 200);
+  const next = await w.slot('FACILITY_PICKUP');
+  assert.equal((await replace(c.token, id, 'OUTBOUND', next)).status, 403);
+  assert.equal((await replace(w.supervisor, id, 'OUTBOUND', next)).status, 200);
   assert.equal((await verify()).status, 201);
 });
 

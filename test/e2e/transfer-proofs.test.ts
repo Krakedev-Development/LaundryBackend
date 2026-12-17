@@ -72,10 +72,15 @@ it('la aprobación directa paga y el rechazo permite subir otro comprobante', as
 it('no aprueba evidencia de un pago con billetera ni sin confirmación manual auditada', async () => {
   const c = await w.newClient('proof-wallet@test.local');
   const id = await w.order(c);
-  const proof = await upload(c, id);
   await w.credit(c.customerId, 100);
   await t.http.post(`${api}/orders/${id}/pay`).set(bearer(c.token))
     .send({ expectedVersion: await w.version(id) }).expect(201);
+  // Evidencia histórica: las versiones anteriores permitían pagar mientras se revisaba.
+  const order = await t.prisma.order.findUniqueOrThrow({ where: { id } });
+  const proof = await t.prisma.transferProof.create({ data: {
+    orderId: id, customerId: c.customerId, amount: order.total,
+    data: new Uint8Array(image), mimeType: 'image/png', sizeBytes: image.length,
+  } });
   assert.equal((await review(id, proof.id)).status, 409);
   await t.prisma.order.update({ where: { id }, data: { paymentMethodKind: 'TRANSFER' } });
   const before = await t.prisma.ledgerEntry.count({ where: { orderId: id } });
@@ -120,4 +125,57 @@ it('un comprobante antiguo con importe distinto no se vincula a la confirmación
   assert.equal((await review(id, proof.id)).status, 409);
   assert.equal((await t.prisma.transferProof.findUniqueOrThrow({ where: { id: proof.id } })).status, 'PENDING_REVIEW');
   assert.equal(await t.prisma.ledgerEntry.count({ where: { orderId: id } }), 2);
+});
+
+
+it('billetera queda bloqueada durante la verificación y se habilita después del rechazo', async () => {
+  const c = await w.newClient('proof-wallet-blocked@test.local');
+  await w.credit(c.customerId, 100);
+  const id = await w.order(c);
+  const proof = await upload(c, id);
+  const before = await t.prisma.ledgerEntry.count({ where: { orderId: id } });
+  const blocked = await t.http.post(api + '/orders/' + id + '/pay').set(bearer(c.token))
+    .send({ expectedVersion: await w.version(id) }).expect(409);
+  assert.match(blocked.body.message, /comprobante.*verificación/);
+  assert.equal(await t.prisma.ledgerEntry.count({ where: { orderId: id } }), before);
+  assert.equal(Number((await t.http.get(api + '/wallet').set(bearer(c.token))).body.balance), 100);
+  await review(id, proof.id, 'REJECT');
+  const paid = await t.http.post(api + '/orders/' + id + '/pay').set(bearer(c.token))
+    .send({ expectedVersion: await w.version(id) }).expect(201);
+  assert.equal(paid.body.paymentStatus, 'PAID');
+  assert.equal(paid.body.amountDue, '0');
+});
+
+it('transferencia aprobada no permite otro débito de billetera', async () => {
+  const c = await w.newClient('proof-wallet-approved@test.local');
+  await w.credit(c.customerId, 100);
+  const id = await w.order(c);
+  const proof = await upload(c, id);
+  await review(id, proof.id);
+  const paid = (await t.http.get(api + '/orders/' + id).set(bearer(c.token))).body;
+  assert.equal(paid.paymentStatus, 'PAID');
+  assert.equal(paid.amountDue, '0');
+  const before = await t.prisma.ledgerEntry.count({ where: { orderId: id } });
+  await t.http.post(api + '/orders/' + id + '/pay').set(bearer(c.token))
+    .send({ expectedVersion: paid.version }).expect(409);
+  assert.equal(await t.prisma.ledgerEntry.count({ where: { orderId: id } }), before);
+  assert.equal(Number((await t.http.get(api + '/wallet').set(bearer(c.token))).body.balance), 100);
+});
+
+it('enviar comprobante y pagar simultáneamente solo admite una vía de pago', async () => {
+  const c = await w.newClient('proof-wallet-race@test.local');
+  await w.credit(c.customerId, 100);
+  const id = await w.order(c);
+  const version = await w.version(id);
+  const results = await Promise.all([
+    t.http.put(api + '/orders/' + id + '/transfer-proof').set(bearer(c.token))
+      .attach('file', image, 'comprobante.png'),
+    t.http.post(api + '/orders/' + id + '/pay').set(bearer(c.token))
+      .send({ expectedVersion: version }),
+  ]);
+  assert.equal(results.filter((result) => result.status >= 200 && result.status < 300).length, 1);
+  assert.equal(results.filter((result) => result.status === 409).length, 1);
+  const pending = await t.prisma.transferProof.count({ where: { orderId: id, status: 'PENDING_REVIEW' } });
+  const debits = await t.prisma.ledgerEntry.count({ where: { orderId: id, type: 'DEBIT' } });
+  assert.ok((pending === 1 && debits === 0) || (pending === 0 && debits === 1));
 });

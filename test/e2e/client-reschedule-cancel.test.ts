@@ -3,7 +3,7 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import { OrderEtaService } from '../../src/tracking/order-eta.service';
 import { TrackingGateway, type OrderStatusBroadcast } from '../../src/tracking/tracking.gateway';
 import { bearer, bootApp, type TestApp } from '../helpers';
-import { api, buildWorld, type Client, type World } from '../world';
+import { api, buildWorld, FULL_POLICY, type Client, type World } from '../world';
 
 // Cancelar y reprogramar desde la app del cliente: el servidor es la fuente de verdad y avisa en
 // tiempo real a la web y al chofer (también al chofer que queda liberado).
@@ -79,106 +79,89 @@ describe('cancelación desde la app del cliente', () => {
   });
 });
 
-describe('reprogramación desde la app del cliente', () => {
-  it('cambiar la franja con chofer asignado libera al chofer, mueve el cupo y avisa', async () => {
+async function inPlant(c: Client, over: Record<string, unknown> = {}) {
+  const id = await confirmed(c, over);
+  await t.prisma.order.update({ where: { id }, data: { status: 'IN_PROCESS' } });
+  await t.prisma.fulfillmentLeg.updateMany({ where: { orderId: id, kind: 'INBOUND' }, data: { status: 'COMPLETED' } });
+  emitted = [];
+  return id;
+}
+describe('reprogramación del cliente limitada a la salida en planta', () => {
+  it('antes de llegar a planta rechaza recogida y salida sin modificar cupos, chofer ni versión', async () => {
     const c = await w.newClient('rs-assigned@test.local');
     const id = await assigned(c);
-    const oldSlot = (await legOf(id, 'INBOUND')).slotId!;
-    const newSlot = await w.slot('DRIVER_PICKUP');
+    const inbound = await legOf(id, 'INBOUND');
+    const version = await w.version(id);
+    const slots = [await w.slot('DRIVER_PICKUP'), await w.slot('DRIVER_DELIVERY')];
     emitted = [];
-
-    const res = await rescheduleExpect(200, c, id, { leg: 'INBOUND', slotId: newSlot });
-    assert.equal(res.body.status, 'CONFIRMED');
-    const leg = await legOf(id, 'INBOUND');
-    assert.equal(leg.slotId, newSlot);
-    assert.equal(leg.driverId, null);
-    assert.equal(await reserved(oldSlot), 0);
-    assert.equal(await reserved(newSlot), 1);
-    const [event] = eventsFor(id);
-    assert.equal(event?.status, 'CONFIRMED');
-    assert.ok((event?.driverUserIds ?? []).includes(driverUserId), 'el chofer liberado recibe el aviso');
-    const last = await t.prisma.orderEvent.findFirstOrThrow({
-      where: { orderId: id }, orderBy: { createdAt: 'desc' },
-    });
-    assert.equal(last.title, 'Recogida reprogramada');
+    await rescheduleExpect(403, c, id, { leg: 'INBOUND', slotId: slots[0] });
+    await rescheduleExpect(403, c, id, { leg: 'OUTBOUND', slotId: slots[1] });
+    assert.equal(await w.version(id), version);
+    assert.equal((await legOf(id, 'INBOUND')).driverId, w.driverId);
+    assert.equal((await legOf(id, 'INBOUND')).slotId, inbound.slotId);
+    assert.equal(await reserved(slots[0]), 0);
+    assert.equal(await reserved(slots[1]), 0);
+    assert.equal(eventsFor(id).length, 0);
   });
-
-  it('cambiar solo la dirección conserva al chofer y el estado', async () => {
-    const c = await w.newClient('rs-address@test.local');
-    const id = await assigned(c);
-    const other = await t.http
-      .post(`${api}/customers/me/addresses`)
-      .set(bearer(c.token))
-      .send({ title: 'Oficina', fullAddress: 'Calle 9 #8-7', latitude: 5.001, longitude: 5.001 })
-      .expect(201);
-    const slotId = (await legOf(id, 'INBOUND')).slotId!;
-    emitted = [];
-
-    const res = await rescheduleExpect(200, c, id, { leg: 'INBOUND', slotId, addressId: other.body.id });
-    assert.equal(res.body.status, 'PICKUP_ASSIGNED');
-    const leg = await legOf(id, 'INBOUND');
-    assert.equal(leg.addressText, 'Calle 9 #8-7');
-    assert.equal(leg.driverId, w.driverId);
-    assert.ok((eventsFor(id)[0]?.driverUserIds ?? []).includes(driverUserId));
+  it('en planta cambia salida y dirección, conserva recogida y mueve los cupos', async () => {
+    const c = await w.newClient('rs-plant@test.local');
+    const pickupSlotId = await w.slot('DRIVER_PICKUP');
+    const previous = await w.slot('DRIVER_DELIVERY');
+    const id = await inPlant(c, { pickupSlotId, outbound: { slotId: previous } });
+    const inbound = await legOf(id, 'INBOUND');
+    const address = await t.http.post(`${api}/customers/me/addresses`).set(bearer(c.token))
+      .send({ title: 'Oficina', fullAddress: 'Calle 9 #8-7', latitude: 5.001, longitude: 5.001 }).expect(201);
+    const next = await w.slot('DRIVER_DELIVERY');
+    const res = await rescheduleExpect(200, c, id, { leg: 'OUTBOUND', slotId: next, addressId: address.body.id });
+    assert.equal(res.body.status, 'IN_PROCESS');
+    assert.equal((await legOf(id, 'OUTBOUND')).addressText, 'Calle 9 #8-7');
+    assert.equal((await legOf(id, 'INBOUND')).slotId, inbound.slotId);
+    assert.equal(await reserved(previous), 0);
+    assert.equal(await reserved(next), 1);
+    assert.equal(eventsFor(id)[0]?.status, 'IN_PROCESS');
   });
-
-  it('sin cambios responde 400 y con otra versión 409', async () => {
-    const c = await w.newClient('rs-same@test.local');
-    const id = await confirmed(c);
-    const slotId = (await legOf(id, 'INBOUND')).slotId!;
-    await rescheduleExpect(400, c, id, { leg: 'INBOUND', slotId });
-    await put(c.token, `/orders/${id}/reschedule`, {
-      expectedVersion: 1, leg: 'INBOUND', slotId: await w.slot('DRIVER_PICKUP'),
-    }).expect(409);
-  });
-
-  it('con la recogida en camino ya no se reprograma', async () => {
-    const c = await w.newClient('rs-started@test.local');
-    const id = await assigned(c);
-    await post(w.driverToken, `/orders/${id}/transitions`, {
-      to: 'HEADING_TO_PICKUP', expectedVersion: await w.version(id),
-    }).expect(201);
+  it('incluso en planta el cliente nunca reprograma la recogida', async () => {
+    const c = await w.newClient('rs-inbound-denied@test.local');
+    const id = await inPlant(c);
     await rescheduleExpect(409, c, id, { leg: 'INBOUND', slotId: await w.slot('DRIVER_PICKUP') });
   });
-
-  it('una recogida posterior a la entrega programada obliga a reprogramar la entrega', async () => {
-    const c = await w.newClient('rs-push@test.local');
-    const pickupSlotId = await w.slot('DRIVER_PICKUP');
-    const deliverySlot = await w.slot('DRIVER_DELIVERY');
-    const id = await confirmed(c, { pickupSlotId, outbound: { slotId: deliverySlot } });
-    const later = await w.slot('DRIVER_PICKUP');
-
-    await rescheduleExpect(200, c, id, { leg: 'INBOUND', slotId: later });
-    const outbound = await legOf(id, 'OUTBOUND');
-    assert.equal(outbound.slotId, null);
-    assert.equal(outbound.status, 'PENDING');
-    assert.equal(await reserved(deliverySlot), 0);
-  });
-
-  it('la entrega se reprograma, pero nunca antes de que termine la recogida', async () => {
-    const c = await w.newClient('rs-outbound@test.local');
-    const early = await w.slot('DRIVER_DELIVERY');
+  it('sin cambios responde 400 y con otra versión 409', async () => {
+    const c = await w.newClient('rs-same@test.local');
     const pickupSlotId = await w.slot('DRIVER_PICKUP');
     const first = await w.slot('DRIVER_DELIVERY');
-    const id = await confirmed(c, { pickupSlotId, outbound: { slotId: first } });
-
+    const id = await inPlant(c, { pickupSlotId, outbound: { slotId: first } });
+    await rescheduleExpect(400, c, id, { leg: 'OUTBOUND', slotId: first });
+    await put(c.token, `/orders/${id}/reschedule`, { expectedVersion: 1, leg: 'OUTBOUND', slotId: await w.slot('DRIVER_DELIVERY') }).expect(409);
+  });
+  it('salida vencida queda reservada a la sede aunque el bloqueo operativo esté desactivado', async () => {
+    const c = await w.newClient('rs-expired-client@test.local');
+    const pickupSlotId = await w.slot('DRIVER_PICKUP');
+    const first = await w.slot('DRIVER_DELIVERY');
+    const id = await inPlant(c, { pickupSlotId, outbound: { slotId: first } });
+    await t.prisma.timeSlot.update({ where: { id: first }, data: { date: new Date('2000-01-01T00:00:00Z') } });
+    const next = await w.slot('DRIVER_DELIVERY');
+    const version = await w.version(id);
+    for (const requireRescheduleExpiredSlots of [true, false]) {
+      await post(w.admin, '/policy', { ...FULL_POLICY, requireRescheduleExpiredSlots }).expect(201);
+      await rescheduleExpect(403, c, id, { leg: 'OUTBOUND', slotId: next });
+    }
+    assert.equal(await w.version(id), version);
+    assert.equal((await legOf(id, 'OUTBOUND')).slotId, first);
+    assert.equal(await reserved(first), 1);
+    assert.equal(await reserved(next), 0);
+    await put(w.supervisor, `/orders/${id}/reschedule`, { expectedVersion: version, leg: 'OUTBOUND', slotId: next }).expect(200);
+  });
+  it('no adelanta la salida al final de la recogida y sigue validando la propiedad', async () => {
+    const c = await w.newClient('rs-owner@test.local');
+    const other = await w.newClient('rs-other@test.local');
+    const early = await w.slot('DRIVER_DELIVERY');
+    const pickup = await w.slot('DRIVER_PICKUP');
+    const first = await w.slot('DRIVER_DELIVERY');
+    const id = await inPlant(c, { pickupSlotId: pickup, outbound: { slotId: first } });
     await rescheduleExpect(422, c, id, { leg: 'OUTBOUND', slotId: early });
     const next = await w.slot('DRIVER_DELIVERY');
+    const response = await reschedule(other, id, { leg: 'OUTBOUND', slotId: next });
+    assert.ok([403, 404].includes(response.status));
     await rescheduleExpect(200, c, id, { leg: 'OUTBOUND', slotId: next });
-    assert.equal((await legOf(id, 'OUTBOUND')).slotId, next);
-    assert.equal(await reserved(first), 0);
-    assert.equal(await reserved(next), 1);
-  });
-
-  it('solo el dueño del pedido reprograma', async () => {
-    const owner = await w.newClient('rs-owner@test.local');
-    const other = await w.newClient('rs-other@test.local');
-    const id = await confirmed(owner);
-    const slotId = await w.slot('DRIVER_PICKUP');
-    const status = (await reschedule(other, id, { leg: 'INBOUND', slotId })).status;
-    assert.ok([403, 404].includes(status));
-    await put(w.admin, `/orders/${id}/reschedule`, {
-      expectedVersion: await w.version(id), leg: 'INBOUND', slotId,
-    }).expect(403);
   });
 });
