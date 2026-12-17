@@ -1094,6 +1094,16 @@ export class OrdersService {
     const policy = await this.policies.requireActive();
     const cutoff = await this.policies.requireParam('cutoffMinutes', policy);
     const expired = !!leg.slot && slotHasEnded(leg.slot, policy.timezone);
+    if (user.role === 'CLIENT') {
+      if (isInbound || !([
+        'AT_FACILITY', 'WEIGHING', 'INSPECTION', 'PRICING_PENDING',
+        'CUSTOMER_APPROVAL_PENDING', 'IN_PROCESS', 'QUALITY_CONTROL',
+        'READY_FOR_DELIVERY', 'READY_FOR_PICKUP', 'DELIVERY_ASSIGNED',
+      ] as OrderStatus[]).includes(order.status))
+        throw new ForbiddenException('Solo puedes reprogramar la salida mientras tu pedido está en planta.');
+      if (expired)
+        throw new ForbiddenException('La franja ya venció. Administración o supervisión debe reprogramarla desde la sede.');
+    }
     if (user.role !== 'CLIENT' && !expired)
       throw new ForbiddenException('La sede solo puede sustituir una franja vencida desde esta acción.');
     if (user.role !== 'CLIENT' && dto.addressId)
