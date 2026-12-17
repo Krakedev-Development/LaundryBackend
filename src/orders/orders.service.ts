@@ -1256,27 +1256,36 @@ export class OrdersService {
 
     const paidOrder = await this.prisma.$transaction(async (tx) => {
       await this.wallet.lockCustomer(tx, order.customerId);
-      const outstanding = new D(order.total).sub(await this.paidAmount(tx, id));
+      const current = await this.loadOrder(id, tx);
+      this.assertVersion(current, dto.expectedVersion);
+      if (['CANCELLED', 'COMPLETED'].includes(current.status))
+        throw new ConflictException('El pedido ya no admite pagos.');
+      const pendingProof = await tx.transferProof.findFirst({
+        where: { orderId: id, status: 'PENDING_REVIEW' }, select: { id: true },
+      });
+      if (pendingProof)
+        throw new ConflictException('Tu comprobante de transferencia está en verificación. Espera la revisión de la sede antes de pagar con billetera.');
+      const outstanding = new D(current.total).sub(await this.paidAmount(tx, id));
       if (outstanding.lte(0)) throw new ConflictException('El pedido no tiene saldo pendiente.');
-      if ((await this.wallet.balance(tx, order.customerId)).lt(outstanding))
+      if ((await this.wallet.balance(tx, current.customerId)).lt(outstanding))
         throw new ConflictException('Saldo insuficiente en la billetera.');
       await this.wallet.post(tx, {
-        customerId: order.customerId,
+        customerId: current.customerId,
         orderId: id,
         type: 'DEBIT',
         amount: outstanding.neg(),
-        reference: `ORDER:${order.number}`,
+        reference: `ORDER:${current.number}`,
         description: 'Pago del pedido',
-        idempotencyKey: `order-payment:${id}:v${order.version}`,
+        idempotencyKey: `order-payment:${id}:v${current.version}`,
       });
-      if (order.status === 'PAYMENT_PENDING') {
-        await this.applyTransition(tx, order, 'CONFIRMED', user, 'Pago recibido');
+      if (current.status === 'PAYMENT_PENDING') {
+        await this.applyTransition(tx, current, 'CONFIRMED', user, 'Pago recibido');
         await tx.order.update({
           where: { id },
           data: { paymentStatus: 'PAID', paymentMethodKind: 'WALLET' },
         });
       } else {
-        await this.bump(tx, order, user, 'Pago de diferencia recibido');
+        await this.bump(tx, current, user, 'Pago de diferencia recibido');
         await tx.order.update({ where: { id }, data: { paymentStatus: 'PAID' } });
       }
       return this.loadOrder(id, tx);
@@ -1391,7 +1400,11 @@ export class OrdersService {
 
     const ref = referenceNumber?.trim() || null;
     const created = await this.prisma.$transaction(async (tx) => {
-      const outstanding = new D(order.total).sub(await this.paidAmount(tx, id));
+      await this.wallet.lockCustomer(tx, order.customerId);
+      const current = await this.loadOrder(id, tx);
+      if (['CANCELLED', 'COMPLETED'].includes(current.status))
+        throw new ConflictException('El pedido ya no admite comprobantes de pago.');
+      const outstanding = new D(current.total).sub(await this.paidAmount(tx, id));
       if (outstanding.lte(0)) {
         throw new ConflictException('El pedido no tiene saldo pendiente por pagar.');
       }
@@ -1399,7 +1412,7 @@ export class OrdersService {
       const proof = await tx.transferProof.create({
         data: {
           orderId: id,
-          customerId: order.customerId,
+          customerId: current.customerId,
           amount: outstanding,
           referenceNumber: ref,
           status: 'PENDING_REVIEW',
@@ -1410,7 +1423,7 @@ export class OrdersService {
         select: TRANSFER_PROOF_SELECT,
       });
 
-      if (order.paymentMethodKind !== 'TRANSFER') {
+      if (current.paymentMethodKind !== 'TRANSFER') {
         await tx.order.update({
           where: { id },
           data: { paymentMethodKind: 'TRANSFER' },
@@ -1420,7 +1433,7 @@ export class OrdersService {
       await tx.orderEvent.create({
         data: {
           orderId: id,
-          status: order.status,
+          status: current.status,
           title: 'Comprobante de transferencia enviado',
           description: ref
             ? `Monto $${outstanding.toFixed(2)} · Ref. ${ref}`
@@ -1435,7 +1448,7 @@ export class OrdersService {
           status: 'ACTIVE',
           OR: [
             { role: 'ADMIN' },
-            { role: 'SUPERVISOR', facilityId: order.facilityId },
+            { role: 'SUPERVISOR', facilityId: current.facilityId },
           ],
         },
         select: { id: true },
@@ -1444,8 +1457,8 @@ export class OrdersService {
         await this.notifications.notifyUser(tx, staff.id, {
           orderId: id,
           category: 'PAYMENT',
-          title: `Comprobante de transferencia · Pedido #${order.number}`,
-          body: `${order.customer.user.name} subió un comprobante por $${outstanding.toFixed(2)}.`,
+          title: `Comprobante de transferencia · Pedido #${current.number}`,
+          body: `${current.customer.user.name} subió un comprobante por $${outstanding.toFixed(2)}.`,
           data: { type: 'TRANSFER_PROOF', orderId: id, proofId: proof.id },
         });
       }
