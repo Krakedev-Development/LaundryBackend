@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
   UnprocessableEntityException,
@@ -121,6 +122,42 @@ const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
 @Injectable()
 export class OrdersService {
+  private expiryTimer?: ReturnType<typeof setInterval>;
+  private expiryRunning = false;
+  onApplicationBootstrap() {
+    if (process.env.ORDER_EXPIRY_JOB === 'off') return;
+    const run = () => void this.releaseExpiredDriverAssignments().catch(error => new Logger('OrderExpiry').error(error));
+    run();
+    this.expiryTimer = setInterval(run, 30_000);
+    this.expiryTimer.unref();
+  }
+  onModuleDestroy() { if (this.expiryTimer) clearInterval(this.expiryTimer); }
+
+  /** No interrumpe recorridos iniciados ni libera reservas o pagos. */
+  async releaseExpiredDriverAssignments() {
+    if (this.expiryRunning) return;
+    this.expiryRunning = true;
+    try {
+      const policy = await this.policies.requireActive();
+      const orders = await this.prisma.order.findMany({ where: { status: { in: ['PICKUP_ASSIGNED', 'DELIVERY_ASSIGNED'] } }, include: ORDER_INCLUDE });
+      for (const order of orders) {
+        const kind = order.status === 'PICKUP_ASSIGNED' ? 'INBOUND' : 'OUTBOUND';
+        const leg = order.legs.find(item => item.kind === kind);
+        if (!leg?.driverId || !leg.driver || leg.status !== 'SCHEDULED' || !leg.slot || !slotHasEnded(leg.slot, policy.timezone)) continue;
+        const userId = leg.driver.userId;
+        const status = kind === 'INBOUND' ? 'CONFIRMED' : 'READY_FOR_DELIVERY';
+        const updated = await this.prisma.$transaction(async tx => {
+          const result = await tx.order.updateMany({ where: { id: order.id, version: order.version, status: order.status }, data: { status, version: { increment: 1 } } });
+          if (!result.count) return null;
+          await tx.fulfillmentLeg.update({ where: { id: leg.id }, data: { driverId: null } });
+          await tx.orderEvent.create({ data: { orderId: order.id, status, title: 'Asignación retirada por horario vencido', description: 'La sede debe reprogramar y asignar nuevamente el servicio.' } });
+          await this.notifications.notifyUser(tx, userId, { orderId: order.id, category: 'ORDER_STATUS', title: 'Servicio retirado por horario vencido', body: 'La franja del pedido #' + order.number + ' terminó. Se retiró de tu bandeja; la sede coordinará la reprogramación.', data: { type: 'ORDER_ASSIGNMENT_EXPIRED', orderId: order.id, leg: kind } });
+          return this.loadOrder(order.id, tx);
+        });
+        if (updated) this.notifyOrderRealtimeStatus(updated, [userId]);
+      }
+    } finally { this.expiryRunning = false; }
+  }
   constructor(
     private readonly prisma: PrismaService,
     private readonly policies: PolicyService,
