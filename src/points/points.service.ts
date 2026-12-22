@@ -126,7 +126,9 @@ export class PointsService {
       orderBy: { createdAt: 'desc' },
     });
     const ids = rows.flatMap((r) => r.generatedPromotionId ? [r.generatedPromotionId] : []);
-    if (!ids.length) return rows;
+    if (!ids.length) return rows.map(r => r.generatedPromoCode
+      ? { ...r, couponStatus: 'UNAVAILABLE', couponValidUntil: null }
+      : r);
     const [promotions, policy] = await Promise.all([
       this.prisma.promotion.findMany({
         where: { id: { in: ids }, customerId: customer.id },

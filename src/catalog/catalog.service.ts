@@ -277,6 +277,7 @@ export class CatalogService {
     if (isStaff) {
       const promos = await this.prisma.promotion.findMany({
         omit: { imageData: true },
+        where: { customerId: null },
         orderBy: { createdAt: 'desc' },
       });
       const ids = promos.map((p) => p.id);
@@ -312,15 +313,9 @@ export class CatalogService {
       omit: { imageData: true },
       where: {
         active: true,
-        AND: [
-          ...promotionWindowWhere(now),
-          {
-            OR: [
-              { customerId: null },
-              ...(customer ? [{ customerId: customer.id }] : []),
-            ],
-          },
-        ],
+        // Personal reward coupons belong to redemption history, never the promotion catalog.
+        customerId: null,
+        AND: promotionWindowWhere(now),
       },
       orderBy: { createdAt: 'desc' },
     });

@@ -16,6 +16,8 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsDateString,
+  IsUUID,
   MaxLength,
   Min,
 } from 'class-validator';
@@ -30,6 +32,8 @@ class NotificationsQuery {
   @IsOptional() @IsIn(['true', 'false']) unread?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page?: number;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) pageSize?: number;
+  @IsOptional() @IsDateString() before?: string;
+  @IsOptional() @IsUUID() beforeId?: string;
 }
 
 class RegisterDeviceTokenDto {
