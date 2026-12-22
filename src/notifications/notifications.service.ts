@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Inject,
   Injectable,
   NotFoundException,
@@ -128,26 +129,44 @@ export class NotificationsService {
 
   async list(
     user: AuthUser,
-    q: { unread?: string; page?: number; pageSize?: number },
+    q: { unread?: string; page?: number; pageSize?: number; before?: string; beforeId?: string },
   ) {
     const owner = await this.ownerWhere(user);
+    if (!!q.before !== !!q.beforeId || (q.before && !Number.isFinite(Date.parse(q.before))))
+      throw new BadRequestException('La posición de las notificaciones no es válida.');
+    if (user.role === 'CLIENT') {
+      await this.prisma.notification.deleteMany({
+        where: { ...owner, readAt: { not: null }, createdAt: { lt: new Date(Date.now() - 30 * 86400000) } },
+      });
+    }
     const page = q.page ?? 1;
     const pageSize = Math.min(q.pageSize ?? 20, 100);
     const where: Prisma.NotificationWhereInput = {
       ...owner,
       ...(q.unread === 'true' ? { readAt: null } : {}),
     };
-    const [total, unread, data] = await Promise.all([
+    const window: Prisma.NotificationWhereInput = q.before ? {
+      AND: [where, { OR: [
+        { createdAt: { lt: new Date(q.before) } },
+        { createdAt: new Date(q.before), id: { lt: q.beforeId } },
+      ] }],
+    } : where;
+    const [total, unread, totalAll, rows] = await Promise.all([
       this.prisma.notification.count({ where }),
       this.prisma.notification.count({ where: { ...owner, readAt: null } }),
+      this.prisma.notification.count({ where: owner }),
       this.prisma.notification.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
+        where: window,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: q.before ? 0 : (page - 1) * pageSize,
+        take: pageSize + 1,
       }),
     ]);
-    return { page, pageSize, total, unread, data };
+    const data = rows.slice(0, pageSize);
+    const hasMore = rows.length > pageSize;
+    const last = data.at(-1);
+    return { page, pageSize, total, totalAll, unread, data, hasMore,
+      nextCursor: hasMore && last ? { before: last.createdAt.toISOString(), beforeId: last.id } : null };
   }
 
   async markRead(user: AuthUser, id: string) {

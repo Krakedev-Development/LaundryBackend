@@ -1,3 +1,4 @@
+import { OrdersService } from "../../src/orders/orders.service";
 import assert from 'node:assert/strict';
 import { after, before, it } from 'node:test';
 import { bearer, bootApp, createUser, login, type TestApp } from '../helpers';
@@ -183,4 +184,38 @@ it('si ambos horarios vencieron, cambiar primero la recogida no permite omitir l
   assert.equal((await replace(w.supervisor, id, 'OUTBOUND', await w.slot('DRIVER_DELIVERY'))).status, 200);
   assert.equal((await get(c.token, id)).body.scheduling.requiresReschedule, false);
   assert.equal((await assign(id)).status, 201);
+});
+
+for (const kind of ['INBOUND', 'OUTBOUND'] as const) it('retira automáticamente y actualiza el mismo pedido: ' + kind, async () => {
+  const c = await w.newClient('expired-auto-' + kind + '@test.local');
+  const id = await w.order(c);
+  if (kind === 'OUTBOUND') {
+    const slotId = await w.slot('DRIVER_DELIVERY');
+    await t.http.put(api + '/orders/' + id + '/outbound').set(bearer(c.token)).send({ expectedVersion: await w.version(id), slotId }).expect(200);
+  }
+  await pay(id);
+  if (kind === 'OUTBOUND') {
+    await t.prisma.order.update({ where: { id }, data: { status: 'READY_FOR_DELIVERY' } });
+    await t.prisma.fulfillmentLeg.updateMany({ where: { orderId: id, kind: 'INBOUND' }, data: { status: 'COMPLETED' } });
+  }
+  const dispatch = async () => post(w.admin, '/orders/' + id + '/assign', { expectedVersion: await w.version(id), leg: kind, driverId: w.driverId });
+  assert.equal((await dispatch()).status, 201);
+  const leg = await t.prisma.fulfillmentLeg.findFirstOrThrow({ where: { orderId: id, kind } });
+  await expire(leg.slotId!);
+  const userId = (await t.prisma.driver.findUniqueOrThrow({ where: { id: w.driverId } })).userId;
+  const service = t.app.get(OrdersService);
+  await service.releaseExpiredDriverAssignments();
+  await service.releaseExpiredDriverAssignments();
+  const current = await t.prisma.order.findUniqueOrThrow({ where: { id } });
+  assert.equal(current.status, kind === 'INBOUND' ? 'CONFIRMED' : 'READY_FOR_DELIVERY');
+  assert.equal(current.paymentStatus, 'PAID');
+  assert.equal((await t.prisma.fulfillmentLeg.findUniqueOrThrow({ where: { id: leg.id } })).driverId, null);
+  assert.equal(await t.prisma.notification.count({ where: { orderId: id, userId, title: 'Servicio retirado por horario vencido' } }), 1);
+  assert.ok([403, 404].includes((await get(w.driverToken, id)).status));
+  const next = await w.slot(kind === 'INBOUND' ? 'DRIVER_PICKUP' : 'DRIVER_DELIVERY');
+  assert.equal((await replace(w.supervisor, id, kind, next)).status, 200);
+  assert.equal((await dispatch()).status, 201);
+  const refreshed = await get(w.driverToken, id).expect(200);
+  assert.equal(refreshed.body.id, id);
+  assert.equal(refreshed.body.legs.find((item: { kind: string }) => item.kind === kind).slotId, next);
 });

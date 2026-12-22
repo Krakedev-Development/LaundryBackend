@@ -13,6 +13,7 @@ function useTestEnvironment(): void {
   process.env.PORT = '4999';
   // Las pruebas llaman a la generación de la agenda directamente, sin temporizador.
   process.env.SLOT_AUTOGEN = 'off';
+  process.env.ORDER_EXPIRY_JOB = 'off';
   process.env.THROTTLE_LIMIT = '100000';
   process.env.THROTTLE_TTL_SECONDS = '60';
   process.env.AUTH_THROTTLE_LIMIT = '100000';
