@@ -22,7 +22,7 @@ import {
 } from '../tracking/tracking.gateway';
 import { PushService } from './push.service';
 
-type Db = Pick<PrismaService, 'notification'> | Prisma.TransactionClient;
+type Db = Pick<PrismaService, 'notification' | 'customer'> | Prisma.TransactionClient;
 
 export interface NotifyInput {
   orderId?: string;
@@ -67,7 +67,9 @@ export class NotificationsService {
   ) {}
 
   async notify(db: Db, customerId: string, n: NotifyInput) {
-    const customer = await this.prisma.customer.findUnique({
+    // La misma conexión de la transacción: el aviso al cliente (chofer o sede) no puede
+    // pedir otra conexión mientras el envío del mensaje sigue abierto.
+    const customer = await db.customer.findUnique({
       where: { id: customerId },
       select: { userId: true },
     });

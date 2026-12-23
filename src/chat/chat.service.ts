@@ -1,10 +1,10 @@
-import { ConflictException, Injectable, Optional } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { NotificationsService } from '../notifications/notifications.service';
 import { OrdersService } from '../orders/orders.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TrackingGateway } from '../tracking/tracking.gateway';
-import { activeLegDriverUserIds } from './chat-recipients';
+import { activeLegDriverUserIds, assignedDriverUserIds } from './chat-recipients';
 
 @Injectable()
 export class ChatService {
@@ -12,7 +12,7 @@ export class ChatService {
     private readonly prisma: PrismaService,
     private readonly orders: OrdersService,
     private readonly notifications: NotificationsService,
-    @Optional() private readonly trackingGateway?: TrackingGateway,
+    private readonly trackingGateway: TrackingGateway,
   ) {}
 
   // El hilo único es del pedido: participan el cliente, el chofer asignado y el personal web.
@@ -24,7 +24,10 @@ export class ChatService {
       );
     }
 
+    // El aviso push queda en el tramo activo. El socket llega a todo chofer asignado:
+    // quien ya cerró la recogida sigue en el hilo hasta que el pedido se cierra.
     const driverUserIds = activeLegDriverUserIds(order.legs);
+    const chatDriverUserIds = assignedDriverUserIds(order.legs);
     const customerUserId = order.customer.userId;
 
     const message = await this.prisma.$transaction(async (tx) => {
@@ -106,19 +109,23 @@ export class ChatService {
       createdAt: message.createdAt,
     };
 
-    this.trackingGateway?.emitChatMessage(
-      {
-        ...wire,
-        orderNumber: order.number,
-        facilityId: order.facilityId,
-        createdAt: message.createdAt.toISOString(),
-      },
-      {
-        customerUserId,
-        driverUserIds,
-        facilityId: order.facilityId,
-      },
-    );
+    try {
+      this.trackingGateway.emitChatMessage(
+        {
+          ...wire,
+          orderNumber: order.number,
+          facilityId: order.facilityId,
+          createdAt: message.createdAt.toISOString(),
+        },
+        {
+          customerUserId,
+          driverUserIds: chatDriverUserIds,
+          facilityId: order.facilityId,
+        },
+      );
+    } catch {
+      // El mensaje ya quedó guardado: un fallo del socket no debe hacer fallar el envío.
+    }
 
     return wire;
   }
