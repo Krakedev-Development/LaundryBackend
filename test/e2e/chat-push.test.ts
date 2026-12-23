@@ -184,13 +184,27 @@ describe('chat en tiempo real y notificaciones push (Expo)', () => {
     const receivedByClient = await clientChatWait;
     assert.equal(receivedByClient.senderName, supMsg.body.senderName);
 
+    // El chofer responde y el cliente recibe ese mensaje en vivo, igual que el del personal.
+    const clientDriverWait = waitForEvent<{ senderRole: string; text: string; senderId: string }>(
+      clientSock,
+      'chat:message:new',
+      (m) => m.senderRole === 'DRIVER' && m.text === 'Voy en camino',
+    );
+    const driverMsg = await post(w.driverToken, `/orders/${orderId}/messages`, {
+      text: 'Voy en camino',
+    }).expect(201);
+    assert.equal(driverMsg.body.senderRole, 'DRIVER');
+    const driverReceivedByClient = await clientDriverWait;
+    assert.equal(driverReceivedByClient.senderId, driverMsg.body.senderId);
+
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(outsiderMessages.length, 0);
     assert.equal(otherSupMessages.length, 0);
 
     // GET /orders/:id/messages incluye senderName para todo el historial.
     const history = await get(w.driverToken, `/orders/${orderId}/messages`).expect(200);
-    assert.equal(history.body.length, 2);
+    assert.equal(history.body.length, 3);
+    assert.equal(history.body[2].senderRole, 'DRIVER');
     assert.ok(history.body.every((m: { senderName?: string }) => Boolean(m.senderName)));
 
     // El chofer consulta su bandeja y marca notificaciones leídas.
