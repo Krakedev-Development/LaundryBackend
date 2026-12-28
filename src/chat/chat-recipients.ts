@@ -12,3 +12,18 @@ export function activeLegDriverUserIds(
     ),
   );
 }
+
+// Todo chofer que estuvo asignado al pedido, también si su tramo ya terminó. El chat
+// sigue abierto hasta COMPLETED o CANCELLED, y ese chofer tiene que recibir el mensaje.
+export function assignedDriverUserIds(
+  legs: ReadonlyArray<{ status: string; driver?: { userId: string | null } | null }>,
+): string[] {
+  return Array.from(
+    new Set(
+      legs
+        .filter((l) => l.status !== 'CANCELLED')
+        .map((l) => l.driver?.userId)
+        .filter((uid): uid is string => typeof uid === 'string' && uid.length > 0),
+    ),
+  );
+}
