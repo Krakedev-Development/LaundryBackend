@@ -25,7 +25,7 @@ export function configureApp(app: INestApplication): void {
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
-  app.enableCors({ origin: origins, credentials: true });
+  app.enableCors({ origin: origins, credentials: true, exposedHeaders: ['Retry-After'] });
   // El WebSocket usa la misma lista de orígenes que el HTTP.
   app.useWebSocketAdapter(new ConfiguredIoAdapter(app, origins));
   app.enableShutdownHooks();

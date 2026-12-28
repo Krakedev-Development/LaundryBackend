@@ -541,9 +541,11 @@ export class OrdersService {
     const order = await this.loadOrder(id);
     this.assertCanView(user, order);
     // Lo pagado y el saldo: la app muestra cuánto falta pagar (p. ej. tras un ajuste de precio).
-    const paid = await this.paidAmount(this.prisma, id);
+    const [paid, policy] = await Promise.all([
+      this.paidAmount(this.prisma, id),
+      this.policies.requireActive(),
+    ]);
     const due = D.max(new D(order.total).sub(paid), 0);
-    const policy = await this.policies.requireActive();
     const expiredLegs = ['CANCELLED', 'COMPLETED', 'DELIVERED'].includes(order.status)
       ? [] : expiredScheduledLegs(order.legs, policy.timezone);
     return {
