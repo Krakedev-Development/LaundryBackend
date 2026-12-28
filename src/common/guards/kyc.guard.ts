@@ -29,11 +29,17 @@ export class KycGuard implements CanActivate {
       ])
     )
       return true;
-    const customer = await this.prisma.customer.findUnique({
-      where: { userId: user.id },
-      select: { kycStatus: true },
-    });
-    if (customer?.kycStatus !== 'APPROVED')
+    // El estado KYC ya viene en la sesión; solo se consulta como respaldo si falta.
+    const kycStatus: string | undefined =
+      user.kycStatus !== undefined
+        ? user.kycStatus
+        : (
+            await this.prisma.customer.findUnique({
+              where: { userId: user.id },
+              select: { kycStatus: true },
+            })
+          )?.kycStatus;
+    if (kycStatus !== 'APPROVED')
       throw new ForbiddenException(
         'Tu identidad aún no está aprobada. Podrás realizar acciones cuando el administrador apruebe tu verificación.',
       );

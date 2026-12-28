@@ -29,6 +29,7 @@ import { UsersModule } from './users/users.module';
 import { DriversModule } from './drivers/drivers.module';
 import { TrackingModule } from './tracking/tracking.module';
 import { ReportsModule } from './reports/reports.module';
+import { MaintenanceModule } from './maintenance/maintenance.module';
 
 @Module({
   imports: [
@@ -78,6 +79,7 @@ import { ReportsModule } from './reports/reports.module';
     ChatModule,
     TrackingModule,
     ReportsModule,
+    MaintenanceModule,
   ],
   providers: [
     // Orden: límite de tasa, autenticación, autorización por rol.

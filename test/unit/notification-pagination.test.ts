@@ -17,6 +17,7 @@ function setup() {
   const matches = (row: any, where: any): boolean => Object.entries(where).every(([key, value]: [string, any]) => {
     if (key === 'OR') return value.some((condition: any) => matches(row, condition));
     if (key === 'AND') return value.every((condition: any) => matches(row, condition));
+    if (key === 'NOT') return !matches(row, value);
     if (value instanceof Date) return row[key]?.getTime() === value.getTime();
     if (value && typeof value === 'object') {
       if ('not' in value) return row[key] !== value.not;
@@ -25,18 +26,20 @@ function setup() {
     return row[key] === value;
   });
   const service = new NotificationsService({ notification: {
-    deleteMany: async ({ where }: any) => { const removed = rows.filter(row => matches(row, where)); removed.forEach(row => rows.splice(rows.indexOf(row), 1)); return { count: removed.length }; },
     count: async ({ where }: any) => rows.filter(row => matches(row, where)).length,
     findMany: async ({ where, skip, take }: any) => rows.filter(row => matches(row, where)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id)).slice(skip, skip + take),
   } } as never, { customerOf: async () => ({ id: 'customer' }) } as never, {} as never);
   return { service, rows, user: { id: 'user', role: 'CLIENT' } as never };
 }
-test('borra solo avisos propios, leídos y anteriores a 30 días', async () => {
+test('oculta solo avisos propios, leídos y anteriores a 30 días, sin escribir', async () => {
   const { service, rows, user } = setup();
   const response = await service.list(user, { pageSize: 10 });
-  assert.equal(rows.some(row => row.id === 'old-read'), false);
-  assert.equal(rows.some(row => row.id === 'old-unread'), true);
-  assert.equal(rows.some(row => row.id === 'foreign'), true);
+  const all = await service.list(user, { pageSize: 100 });
+  const ids = all.data.map(row => row.id);
+  assert.equal(ids.includes('old-read'), false);
+  assert.equal(ids.includes('old-unread'), true);
+  assert.equal(ids.includes('foreign'), false);
+  assert.equal(rows.length, 26);
   assert.equal(response.total, 24);
   assert.equal(response.data.length, 10);
   assert.equal(response.hasMore, true);

@@ -45,12 +45,35 @@ const PARAM_LABELS: Record<PolicyParam, string> = {
   walletTopUpMax: 'recarga máxima de billetera',
 };
 
+const POLICY_CACHE_TTL_MS = 5000;
+
 @Injectable()
 export class PolicyService {
+  // Reloj inyectable (milisegundos) para poder probar la expiración de la caché.
+  now: () => number = () => Date.now();
+
+  private cached: { policy: BusinessPolicy; expiresAt: number } | null = null;
+  private generation = 0;
+
   constructor(private readonly prisma: PrismaService) {}
 
+  // Caché en memoria de la política activa. No se cachea su ausencia, y toda
+  // publicación hecha por este servicio la invalida. Devuelve una copia superficial.
   async getActive(): Promise<BusinessPolicy | null> {
-    return this.prisma.businessPolicy.findFirst({ where: { active: true } });
+    const cached = this.cached;
+    if (cached && cached.expiresAt > this.now()) return { ...cached.policy };
+    const generation = this.generation;
+    const policy = await this.prisma.businessPolicy.findFirst({
+      where: { active: true },
+    });
+    if (policy && generation === this.generation)
+      this.cached = { policy, expiresAt: this.now() + POLICY_CACHE_TTL_MS };
+    return policy ? { ...policy } : null;
+  }
+
+  private invalidateCache(): void {
+    this.generation++;
+    this.cached = null;
   }
 
   // La operación no puede arrancar sin una política definida por el administrador.
@@ -100,7 +123,7 @@ export class PolicyService {
       );
     const { reason, ...values } = dto;
 
-    return withSerializableRetry(() =>
+    const result = await withSerializableRetry(() =>
       this.prisma.$transaction(
       async (tx) => {
         const last = await tx.businessPolicy.findFirst({
@@ -136,5 +159,7 @@ export class PolicyService {
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
       ),
     );
+    this.invalidateCache();
+    return result;
   }
 }

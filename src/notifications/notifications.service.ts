@@ -34,6 +34,9 @@ export interface NotifyInput {
 }
 
 const NOTIFY_MANY_BATCH_SIZE = 500;
+// Regla de producto: el cliente no ve los avisos leídos con más de 30 días. El borrado físico
+// lo decide la retención de datos; esta constante solo gobierna lo visible.
+const CLIENT_READ_VISIBILITY_DAYS = 30;
 
 // Textos al cliente por estado del pedido. Solo los hitos que le importan generan aviso.
 const STATUS_COPY: Partial<Record<OrderStatus, { title: string; body: string }>> = {
@@ -164,14 +167,23 @@ export class NotificationsService {
     user: AuthUser,
     q: { unread?: string; page?: number; pageSize?: number; before?: string; beforeId?: string },
   ) {
-    const owner = await this.ownerWhere(user);
+    const scope = await this.ownerWhere(user);
+    const owner: Prisma.NotificationWhereInput =
+      user.role === 'CLIENT'
+        ? {
+            AND: [
+              scope,
+              {
+                NOT: {
+                  readAt: { not: null },
+                  createdAt: { lt: new Date(Date.now() - CLIENT_READ_VISIBILITY_DAYS * 86400000) },
+                },
+              },
+            ],
+          }
+        : scope;
     if (!!q.before !== !!q.beforeId || (q.before && !Number.isFinite(Date.parse(q.before))))
       throw new BadRequestException('La posición de las notificaciones no es válida.');
-    if (user.role === 'CLIENT') {
-      await this.prisma.notification.deleteMany({
-        where: { ...owner, readAt: { not: null }, createdAt: { lt: new Date(Date.now() - 30 * 86400000) } },
-      });
-    }
     const page = q.page ?? 1;
     const pageSize = Math.min(q.pageSize ?? 20, 100);
     const where: Prisma.NotificationWhereInput = {

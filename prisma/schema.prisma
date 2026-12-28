@@ -286,6 +286,7 @@ model RefreshToken {
   createdAt DateTime  @default(now())
 
   @@index([userId])
+  @@index([expiresAt])
 }
 
 // Código de un solo uso para restablecer la contraseña desde la app (vía correo).
@@ -301,6 +302,7 @@ model PasswordResetCode {
   createdAt DateTime  @default(now())
 
   @@index([userId, createdAt])
+  @@index([expiresAt])
 }
 
 model Customer {
@@ -401,6 +403,7 @@ model DriverLocationPoint {
 
   @@index([driverId, recordedAt])
   @@index([orderId, recordedAt])
+  @@index([recordedAt])
 }
 
 // ---------------------------------------------------------------- Organizacion y geografia
@@ -794,6 +797,8 @@ model Order {
   @@index([customerId, status])
   @@index([facilityId, status])
   @@index([status])
+  @@index([facilityId, createdAt])
+  @@index([createdAt])
 }
 
 model OrderItem {
@@ -1128,6 +1133,8 @@ model Notification {
 
   @@index([customerId, readAt])
   @@index([userId, readAt])
+  @@index([userId, createdAt])
+  @@index([customerId, createdAt])
 }
 
 model DeviceToken {

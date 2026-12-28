@@ -74,6 +74,15 @@ export class EnvironmentVariables {
   @IsString()
   @IsNotEmpty()
   KYC_ENCRYPTION_KEY?: string;
+
+  // Retención de datos operativos (días salvo RETENTION_INTERVAL_MINUTES). Todo opcional.
+  @IsOptional() @IsIn(['true', 'false']) RETENTION_ENABLED?: string;
+  @IsOptional() @IsInt() @Min(1) RETENTION_INTERVAL_MINUTES?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_LOCATION_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_IDEMPOTENCY_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_TOKEN_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_RESET_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_NOTIFICATIONS_DAYS?: number;
 }
 
 export function validateEnv(raw: Record<string, unknown>): EnvironmentVariables {
