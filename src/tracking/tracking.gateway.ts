@@ -13,6 +13,7 @@ import {
 } from '@nestjs/websockets';
 import type { Server, Socket } from 'socket.io';
 import type { OrderStatus, UserRole } from '../generated/prisma/client';
+import { mapWithConcurrency } from '../common/concurrency';
 import { PrismaService } from '../prisma/prisma.service';
 import { DriverStatusService, type AppliedDriverStatus } from './driver-status.service';
 import {
@@ -21,6 +22,8 @@ import {
   validateDriverCoordinates,
   type LiveDriverLocation,
 } from './tracking.constants';
+import { SingleFlightCache } from './single-flight-cache';
+import { TrackedLegsCache } from './tracked-legs-cache';
 import {
   evaluateDriverInactivityAlerts,
   haversineMeters,
@@ -55,6 +58,10 @@ interface CachedDriverProfile {
 
 const TRACKED_LEGS_TTL_MS = 10_000;
 const DRIVER_PROFILE_TTL_MS = 60_000;
+const ADMIN_MAP_SNAPSHOT_TTL_MS = 3_000;
+const LOCATION_WRITE_CONCURRENCY = 10;
+// Las presencias sin conexión más viejas que esto ya no aportan como "visto por última vez".
+const DRIVER_PRESENCE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -149,6 +156,77 @@ const DELIVERY_MAP_STATUSES: readonly OrderStatus[] = [
   'ARRIVED_FOR_DELIVERY',
 ];
 
+// Consultas del snapshot del mapa con solo los campos que usa; se comparten entre suscripciones.
+async function queryAdminMapRows(prisma: PrismaService, scopedFacilityId: string | undefined) {
+  const [drivers, orders, incidents] = await Promise.all([
+    prisma.driver.findMany({
+      where: scopedFacilityId ? { facilityId: scopedFacilityId } : {},
+      select: {
+        id: true,
+        vehicle: true,
+        plate: true,
+        status: true,
+        facilityId: true,
+        latitude: true,
+        longitude: true,
+        locationAt: true,
+        user: { select: { name: true, phone: true } },
+        facility: { select: { zoneId: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    }),
+    prisma.order.findMany({
+      where: {
+        ...(scopedFacilityId ? { facilityId: scopedFacilityId } : {}),
+        status: { in: [...PICKUP_MAP_STATUSES, ...DELIVERY_MAP_STATUSES] },
+      },
+      select: {
+        id: true,
+        number: true,
+        status: true,
+        facilityId: true,
+        customer: { select: { user: { select: { name: true } } } },
+        facility: { select: { zoneId: true } },
+        legs: {
+          select: {
+            kind: true,
+            addressText: true,
+            latitude: true,
+            longitude: true,
+          },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+    }),
+    prisma.incident.findMany({
+      where: {
+        status: { in: ['OPEN', 'IN_REVIEW'] },
+        ...(scopedFacilityId ? { order: { facilityId: scopedFacilityId } } : {}),
+      },
+      select: {
+        id: true,
+        description: true,
+        severity: true,
+        status: true,
+        order: {
+          select: {
+            id: true,
+            number: true,
+            facilityId: true,
+            facility: { select: { zoneId: true } },
+            legs: {
+              where: { kind: 'INBOUND' },
+              select: { latitude: true, longitude: true },
+            },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    }),
+  ]);
+  return { drivers, orders, incidents };
+}
+
 function userRoom(userId: string): string {
   return `user:${userId}`;
 }
@@ -225,12 +303,12 @@ export class TrackingGateway
   private readonly adminMapLastEmitAt = new Map<string, number>();
   // Cachés para no consultar la base en cada posición (el chofer envía una cada pocos segundos).
   private readonly driverIdByUser = new Map<string, string>();
-  private readonly trackedLegsByDriver = new Map<
+  private readonly trackedLegs = new TrackedLegsCache<TrackedLeg>(TRACKED_LEGS_TTL_MS);
+  // Filas del snapshot del mapa por alcance (ADMIN o SUPERVISOR de una sede), con single-flight.
+  private readonly adminMapRows = new Map<
     string,
-    { expiresAt: number; legs: TrackedLeg[] }
+    SingleFlightCache<Awaited<ReturnType<typeof queryAdminMapRows>>>
   >();
-  // Sube con cada cambio de estado: una consulta iniciada antes no guarda su resultado viejo.
-  private trackedLegsGeneration = 0;
   private readonly driverProfiles = new Map<
     string,
     { expiresAt: number; profile: CachedDriverProfile }
@@ -239,6 +317,8 @@ export class TrackingGateway
   private readonly driverLastMoved = new Map<string, PersistedHistorySample>();
   private batchTimer: ReturnType<typeof setInterval> | null = null;
   private inactivityTimer: ReturnType<typeof setInterval> | null = null;
+  private flushingLocations = false;
+  private runningInactivityCheck = false;
   // Conexiones en vivo de cada chofer (por id de usuario): estar conectado cuenta como señal
   // aunque el chofer esté quieto y no envíe GPS.
   private readonly driverPresence = new Map<string, { connected: number; lastSeenAt: number }>();
@@ -254,14 +334,13 @@ export class TrackingGateway
     this.logger.log('TrackingGateway WebSocket inicializado');
     if (!this.batchTimer) {
       this.batchTimer = setInterval(() => {
-        void this.flushLocationWrites();
+        void this.guardedFlushLocationWrites();
       }, 2_000);
       this.batchTimer.unref();
     }
     if (!this.inactivityTimer) {
       this.inactivityTimer = setInterval(() => {
-        void this.broadcastDriverInactivityAlerts();
-        void this.runDriverStatusSweep();
+        void this.guardedInactivityCheck();
       }, INACTIVITY_CHECK_INTERVAL_MS);
       this.inactivityTimer.unref();
     }
@@ -275,6 +354,36 @@ export class TrackingGateway
     if (this.inactivityTimer) {
       clearInterval(this.inactivityTimer);
       this.inactivityTimer = null;
+    }
+  }
+
+  // Evita que dos vueltas del temporizador se solapen si la anterior aún no termina.
+  private async guardedFlushLocationWrites(): Promise<void> {
+    if (this.flushingLocations) return;
+    this.flushingLocations = true;
+    try {
+      await this.flushLocationWrites();
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Volcado de ubicaciones falló: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      this.flushingLocations = false;
+    }
+  }
+
+  private async guardedInactivityCheck(): Promise<void> {
+    if (this.runningInactivityCheck) return;
+    this.runningInactivityCheck = true;
+    try {
+      this.pruneDriverPresence();
+      await Promise.all([this.broadcastDriverInactivityAlerts(), this.runDriverStatusSweep()]);
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Revisión periódica de choferes falló: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      this.runningInactivityCheck = false;
     }
   }
 
@@ -332,7 +441,11 @@ export class TrackingGateway
       if (user.role === 'DRIVER') this.markDriverPresence(user.id, 1);
 
       if (user.role === 'ADMIN' || user.role === 'SUPERVISOR') {
-        void client.join('admins');
+        Promise.resolve(client.join('admins')).catch((err: unknown) => {
+          this.logger.warn(
+            `No se pudo unir al canal de administración: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
       }
       if (user.role === 'ADMIN') await client.join(STAFF_ALL_ROOM);
       if (user.role === 'SUPERVISOR' && user.facilityId)
@@ -362,6 +475,15 @@ export class TrackingGateway
       connected: Math.max(0, current.connected + delta),
       lastSeenAt: Date.now(),
     });
+  }
+
+  // Quita presencias sin conexión y muy antiguas; las recientes siguen sirviendo como "visto por última vez".
+  private pruneDriverPresence(now = Date.now()): void {
+    for (const [userId, presence] of this.driverPresence) {
+      if (presence.connected === 0 && now - presence.lastSeenAt > DRIVER_PRESENCE_MAX_AGE_MS) {
+        this.driverPresence.delete(userId);
+      }
+    }
   }
 
   /** Última señal del chofer: conexión en vivo abierta, último GPS recibido o última ubicación guardada. */
@@ -406,7 +528,13 @@ export class TrackingGateway
     for (const c of changes) {
       this.invalidateDriverProfile(c.driverId);
       if (c.status === 'OFFLINE') this.emitDriverOfflineToAdminMap(c.driverId, c.facilityId);
-      else void this.emitDriverProfileToAdminMap(c.driverId);
+      else {
+        this.emitDriverProfileToAdminMap(c.driverId).catch((err: unknown) => {
+          this.logger.warn(
+            `No se pudo emitir el perfil del chofer al mapa: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
       this.emitToUser(c.userId, 'driver:status:changed', { status: c.status, reason: c.reason });
     }
   }
@@ -587,7 +715,8 @@ export class TrackingGateway
 
   emitOrderStatusChanged(payload: OrderStatusBroadcast): void {
     // Un cambio de estado o de asignación puede abrir o cerrar el seguimiento de un chofer.
-    this.invalidateTrackedLegs();
+    this.invalidateTrackedLegsFor(payload);
+    for (const cache of this.adminMapRows.values()) cache.invalidate();
     if (!this.server) return;
     const wire = {
       orderId: payload.orderId,
@@ -718,16 +847,30 @@ export class TrackingGateway
     return driver.id;
   }
 
-  private invalidateTrackedLegs(): void {
-    this.trackedLegsGeneration += 1;
-    this.trackedLegsByDriver.clear();
+  // Invalidación dirigida: solo los choferes del pedido. Si alguno no se puede resolver a su
+  // id de chofer (o el aviso no trae la lista), se vacía todo como respaldo.
+  private invalidateTrackedLegsFor(payload: OrderStatusBroadcast): void {
+    if (!payload.driverUserIds) {
+      this.trackedLegs.invalidateAll();
+      return;
+    }
+    const driverIds: string[] = [];
+    for (const userId of payload.driverUserIds) {
+      const driverId = this.driverIdByUser.get(userId);
+      if (!driverId) {
+        this.trackedLegs.invalidateAll();
+        return;
+      }
+      driverIds.push(driverId);
+    }
+    this.trackedLegs.invalidateFor(payload.orderId, driverIds);
   }
 
   // Pedidos del chofer con seguimiento en vivo hacia el cliente (caché corta, ver arriba).
   private async loadTrackedLegs(driverId: string): Promise<TrackedLeg[]> {
-    const cached = this.trackedLegsByDriver.get(driverId);
-    if (cached && cached.expiresAt > Date.now()) return cached.legs;
-    const generation = this.trackedLegsGeneration;
+    const cached = this.trackedLegs.get(driverId);
+    if (cached) return cached;
+    const generation = this.trackedLegs.currentGeneration();
     const rows = await this.prisma.fulfillmentLeg.findMany({
       where: {
         driverId,
@@ -753,12 +896,7 @@ export class TrackingGateway
       status: row.order.status,
       customerUserId: row.order.customer.userId,
     }));
-    if (generation === this.trackedLegsGeneration) {
-      this.trackedLegsByDriver.set(driverId, {
-        expiresAt: Date.now() + TRACKED_LEGS_TTL_MS,
-        legs,
-      });
-    }
+    this.trackedLegs.set(driverId, legs, generation);
     return legs;
   }
 
@@ -928,9 +1066,15 @@ export class TrackingGateway
     try {
       const drivers = await this.prisma.driver.findMany({
         where: { status: { in: ['AVAILABLE', 'ON_SERVICE'] } },
-        include: {
+        select: {
+          id: true,
+          facilityId: true,
+          status: true,
+          latitude: true,
+          longitude: true,
+          locationAt: true,
           user: { select: { name: true } },
-          facility: { select: { id: true, zoneId: true } },
+          facility: { select: { zoneId: true } },
           legs: {
             where: {
               status: { notIn: ['COMPLETED', 'CANCELLED'] },
@@ -990,56 +1134,15 @@ export class TrackingGateway
     const isSupervisor = role === 'SUPERVISOR';
     const scopedFacilityId = isSupervisor ? (facilityId ?? NO_FACILITY_ID) : undefined;
 
-    const [drivers, orders, incidents] = await Promise.all([
-      this.prisma.driver.findMany({
-        where: isSupervisor ? { facilityId: scopedFacilityId } : {},
-        include: {
-          user: { select: { name: true, phone: true } },
-          facility: { select: { id: true, zoneId: true } },
-        },
-        orderBy: { createdAt: 'asc' },
-      }),
-      this.prisma.order.findMany({
-        where: {
-          ...(isSupervisor ? { facilityId: scopedFacilityId } : {}),
-          status: { in: [...PICKUP_MAP_STATUSES, ...DELIVERY_MAP_STATUSES] },
-        },
-        include: {
-          customer: { include: { user: { select: { name: true } } } },
-          facility: { select: { id: true, zoneId: true } },
-          legs: {
-            select: {
-              kind: true,
-              addressText: true,
-              latitude: true,
-              longitude: true,
-            },
-          },
-        },
-        orderBy: { updatedAt: 'desc' },
-      }),
-      this.prisma.incident.findMany({
-        where: {
-          status: { in: ['OPEN', 'IN_REVIEW'] },
-          ...(isSupervisor ? { order: { facilityId: scopedFacilityId } } : {}),
-        },
-        include: {
-          order: {
-            select: {
-              id: true,
-              number: true,
-              facilityId: true,
-              facility: { select: { zoneId: true } },
-              legs: {
-                where: { kind: 'INBOUND' },
-                select: { latitude: true, longitude: true },
-              },
-            },
-          },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-    ]);
+    const cacheKey = scopedFacilityId ? `SUPERVISOR:${scopedFacilityId}` : 'ADMIN';
+    let cache = this.adminMapRows.get(cacheKey);
+    if (!cache) {
+      cache = new SingleFlightCache(ADMIN_MAP_SNAPSHOT_TTL_MS);
+      this.adminMapRows.set(cacheKey, cache);
+    }
+    const { drivers, orders, incidents } = await cache.get(() =>
+      queryAdminMapRows(this.prisma, scopedFacilityId),
+    );
 
     return {
       scope: role,
@@ -1135,23 +1238,21 @@ export class TrackingGateway
     const entries = Array.from(this.locationWriteQueue.entries());
     this.locationWriteQueue.clear();
 
-    await Promise.all(
-      entries.map(([driverId, fix]) =>
-        this.prisma.driver
-          .updateMany({
-            where: { id: driverId },
-            data: {
-              latitude: fix.lat,
-              longitude: fix.lng,
-              locationAt: new Date(fix.timestamp),
-            },
-          })
-          .catch((err: unknown) => {
-            this.logger.warn(
-              `Batch location update falló para ${driverId}: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }),
-      ),
+    await mapWithConcurrency(entries, LOCATION_WRITE_CONCURRENCY, ([driverId, fix]) =>
+      this.prisma.driver
+        .updateMany({
+          where: { id: driverId },
+          data: {
+            latitude: fix.lat,
+            longitude: fix.lng,
+            locationAt: new Date(fix.timestamp),
+          },
+        })
+        .catch((err: unknown) => {
+          this.logger.warn(
+            `Batch location update falló para ${driverId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }),
     );
   }
 

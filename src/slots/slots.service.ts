@@ -8,6 +8,7 @@ import {
 import { nowIn } from '../common/time';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { Prisma, type TimeSlot } from '../generated/prisma/client';
+import { withSerializableRetry } from '../common/prisma-retry';
 import { PolicyService } from '../policy/policy.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type {
@@ -67,7 +68,8 @@ export class SlotsService {
     if (!facility || !facility.active)
       throw new NotFoundException('La sede no existe o está inactiva.');
 
-    return this.prisma.$transaction(
+    return withSerializableRetry(() =>
+      this.prisma.$transaction(
       async (tx) => {
         const sameDay = await tx.timeSlot.findMany({
           where: {
@@ -98,6 +100,7 @@ export class SlotsService {
         return this.view(slot, true);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
     );
   }
 

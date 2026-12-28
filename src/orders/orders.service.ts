@@ -119,6 +119,11 @@ const GATE_OWNER: Record<Exclude<Gate, 'NONE'>, string> = {
   ADJUSTMENT: 'ajustes de precio',
 };
 
+const EXPIRY_BATCH_SIZE = 200;
+// Tope alto a propósito: el cursor se reinicia en cada corrida, así que un tope bajo dejaría sin
+// revisar a los pedidos de id mayor si hubiera muchos asignados con franja de hoy o ayer.
+const EXPIRY_MAX_BATCHES_PER_RUN = 50;
+
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
 @Injectable()
@@ -140,24 +145,72 @@ export class OrdersService {
     this.expiryRunning = true;
     try {
       const policy = await this.policies.requireActive();
-      const orders = await this.prisma.order.findMany({ where: { status: { in: ['PICKUP_ASSIGNED', 'DELIVERY_ASSIGNED'] } }, include: ORDER_INCLUDE });
-      for (const order of orders) {
-        const kind = order.status === 'PICKUP_ASSIGNED' ? 'INBOUND' : 'OUTBOUND';
-        const leg = order.legs.find(item => item.kind === kind);
-        if (!leg?.driverId || !leg.driver || leg.status !== 'SCHEDULED' || !leg.slot || !slotHasEnded(leg.slot, policy.timezone)) continue;
-        const userId = leg.driver.userId;
-        const status = kind === 'INBOUND' ? 'CONFIRMED' : 'READY_FOR_DELIVERY';
-        const updated = await this.prisma.$transaction(async tx => {
-          const result = await tx.order.updateMany({ where: { id: order.id, version: order.version, status: order.status }, data: { status, version: { increment: 1 } } });
-          if (!result.count) return null;
-          await tx.fulfillmentLeg.update({ where: { id: leg.id }, data: { driverId: null } });
-          await tx.orderEvent.create({ data: { orderId: order.id, status, title: 'Asignación retirada por horario vencido', description: 'La sede debe reprogramar y asignar nuevamente el servicio.' } });
-          await this.notifications.notifyUser(tx, userId, { orderId: order.id, category: 'ORDER_STATUS', title: 'Servicio retirado por horario vencido', body: 'La franja del pedido #' + order.number + ' terminó. Se retiró de tu bandeja; la sede coordinará la reprogramación.', data: { type: 'ORDER_ASSIGNMENT_EXPIRED', orderId: order.id, leg: kind } });
-          return this.loadOrder(order.id, tx);
+      // Ninguna franja con fecha local posterior a "mañana UTC" puede haber terminado en ninguna zona
+      // horaria (UTC-12 a UTC+14), por lo que el prefiltro por fecha nunca descarta un pedido vencido.
+      const tomorrowUtc = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1));
+      let lastId: string | undefined;
+      for (let batch = 0; batch < EXPIRY_MAX_BATCHES_PER_RUN; batch++) {
+        const orders = await this.prisma.order.findMany({
+          where: {
+            status: { in: ['PICKUP_ASSIGNED', 'DELIVERY_ASSIGNED'] },
+            legs: { some: { status: 'SCHEDULED', driverId: { not: null }, slotId: { not: null }, slot: { date: { lte: tomorrowUtc } } } },
+            ...(lastId ? { id: { gt: lastId } } : {}),
+          },
+          select: {
+            id: true,
+            number: true,
+            status: true,
+            version: true,
+            legs: { select: { id: true, kind: true, status: true, driverId: true, driver: { select: { userId: true } }, slot: { select: { date: true, endTime: true } } } },
+          },
+          orderBy: { id: 'asc' },
+          take: EXPIRY_BATCH_SIZE,
         });
-        if (updated) this.notifyOrderRealtimeStatus(updated, [userId]);
+        if (!orders.length) break;
+        lastId = orders[orders.length - 1].id;
+        await this.releaseExpiredBatch(orders, policy.timezone);
+        if (orders.length < EXPIRY_BATCH_SIZE) break;
       }
     } finally { this.expiryRunning = false; }
+  }
+
+  /**
+   * El guard de versión (`version` + `status` en el updateMany) evita la doble escritura cuando
+   * varias réplicas barren el mismo pedido: solo una consigue actualizar la fila y las demás la omiten.
+   */
+  private async releaseExpiredBatch(
+    orders: Array<{
+      id: string;
+      number: number | string;
+      status: OrderStatus;
+      version: number;
+      legs: Array<{
+        id: string;
+        kind: 'INBOUND' | 'OUTBOUND';
+        status: string;
+        driverId: string | null;
+        driver: { userId: string } | null;
+        slot: { date: Date; endTime: string } | null;
+      }>;
+    }>,
+    timezone: string,
+  ) {
+    for (const order of orders) {
+      const kind = order.status === 'PICKUP_ASSIGNED' ? 'INBOUND' : 'OUTBOUND';
+      const leg = order.legs.find(item => item.kind === kind);
+      if (!leg?.driverId || !leg.driver || leg.status !== 'SCHEDULED' || !leg.slot || !slotHasEnded(leg.slot, timezone)) continue;
+      const userId = leg.driver.userId;
+      const status = kind === 'INBOUND' ? 'CONFIRMED' : 'READY_FOR_DELIVERY';
+      const updated = await this.prisma.$transaction(async tx => {
+        const result = await tx.order.updateMany({ where: { id: order.id, version: order.version, status: order.status }, data: { status, version: { increment: 1 } } });
+        if (!result.count) return null;
+        await tx.fulfillmentLeg.update({ where: { id: leg.id }, data: { driverId: null } });
+        await tx.orderEvent.create({ data: { orderId: order.id, status, title: 'Asignación retirada por horario vencido', description: 'La sede debe reprogramar y asignar nuevamente el servicio.' } });
+        await this.notifications.notifyUser(tx, userId, { orderId: order.id, category: 'ORDER_STATUS', title: 'Servicio retirado por horario vencido', body: 'La franja del pedido #' + order.number + ' terminó. Se retiró de tu bandeja; la sede coordinará la reprogramación.', data: { type: 'ORDER_ASSIGNMENT_EXPIRED', orderId: order.id, leg: kind } });
+        return this.loadOrder(order.id, tx);
+      });
+      if (updated) this.notifyOrderRealtimeStatus(updated, [userId]);
+    }
   }
   constructor(
     private readonly prisma: PrismaService,
@@ -2130,7 +2183,13 @@ export class OrdersService {
     });
     this.orderEta?.syncTrackingForStatus(order.id, order.status);
     // Iniciar recorrido pone al chofer En servicio; al cerrar el tramo vuelve a Disponible.
-    void this.trackingGateway?.reconcileDriverStatusesForUsers(driverUserIds);
+    void this.trackingGateway
+      ?.reconcileDriverStatusesForUsers(driverUserIds)
+      .catch((error: unknown) =>
+        new Logger('OrderRealtime').error(
+          'No se pudo reconciliar el estado de los choferes: ' + (error instanceof Error ? error.message : 'error desconocido'),
+        ),
+      );
   }
 
   private view(order: FullOrder) {

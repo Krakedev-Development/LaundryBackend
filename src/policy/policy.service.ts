@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, type BusinessPolicy } from '../generated/prisma/client';
 import type { AuthUser } from '../common/decorators/auth.decorators';
+import { withSerializableRetry } from '../common/prisma-retry';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreatePolicyDto, isValidTimezone } from './dto/policy.dto';
 
@@ -99,7 +100,8 @@ export class PolicyService {
       );
     const { reason, ...values } = dto;
 
-    return this.prisma.$transaction(
+    return withSerializableRetry(() =>
+      this.prisma.$transaction(
       async (tx) => {
         const last = await tx.businessPolicy.findFirst({
           orderBy: { version: 'desc' },
@@ -132,6 +134,7 @@ export class PolicyService {
         return created;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
     );
   }
 }

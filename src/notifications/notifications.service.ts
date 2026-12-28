@@ -33,6 +33,8 @@ export interface NotifyInput {
   channelId?: string;
 }
 
+const NOTIFY_MANY_BATCH_SIZE = 500;
+
 // Textos al cliente por estado del pedido. Solo los hitos que le importan generan aviso.
 const STATUS_COPY: Partial<Record<OrderStatus, { title: string; body: string }>> = {
   CONFIRMED: { title: 'Pedido confirmado', body: 'Recibimos tu pago y tu pedido está confirmado.' },
@@ -87,6 +89,35 @@ export class NotificationsService {
     });
     if (userId) {
       this.dispatchRealtimeAndPush(userId, created, n);
+    }
+    return created;
+  }
+
+  // Versión por lotes de `notify`: mismas filas, push y eventos de socket, sin consultas por cliente.
+  async notifyMany(db: Db, customerIds: string[], n: NotifyInput) {
+    const created: Awaited<ReturnType<Db['notification']['create']>>[] = [];
+    for (let i = 0; i < customerIds.length; i += NOTIFY_MANY_BATCH_SIZE) {
+      const ids = customerIds.slice(i, i + NOTIFY_MANY_BATCH_SIZE);
+      const customers = await db.customer.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, userId: true },
+      });
+      const userIdByCustomer = new Map(customers.map((c) => [c.id, c.userId]));
+      const rows = await db.notification.createManyAndReturn({
+        data: ids.map((customerId) => ({
+          customerId,
+          userId: userIdByCustomer.get(customerId) ?? null,
+          orderId: n.orderId,
+          category: n.category,
+          title: n.title,
+          body: n.body,
+          ...(n.data ? { data: n.data as Prisma.InputJsonValue } : {}),
+        })),
+      });
+      for (const row of rows) {
+        if (row.userId) this.dispatchRealtimeAndPush(row.userId, row, n);
+      }
+      created.push(...rows);
     }
     return created;
   }

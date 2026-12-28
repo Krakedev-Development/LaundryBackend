@@ -11,6 +11,7 @@ import {
 import { nowIn } from '../common/time';
 import type { AuthUser } from '../common/decorators/auth.decorators';
 import { Prisma, type SlotTemplate } from '../generated/prisma/client';
+import { withSerializableRetry } from '../common/prisma-retry';
 import { PolicyService } from '../policy/policy.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type {
@@ -88,7 +89,8 @@ export class SlotTemplatesService implements OnApplicationBootstrap, OnModuleDes
     if (!facility || !facility.active)
       throw new NotFoundException('La sede no existe o está inactiva.');
 
-    const template = await this.prisma.$transaction(
+    const template = await withSerializableRetry(() =>
+      this.prisma.$transaction(
       async (tx) => {
         const sameDay = await tx.slotTemplate.findMany({
           where: { facilityId: dto.facilityId, context: dto.context, weekday: dto.weekday },
@@ -105,6 +107,7 @@ export class SlotTemplatesService implements OnApplicationBootstrap, OnModuleDes
         return created;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
     );
     const generated = await this.generate({ facilityId: template.facilityId });
     return { ...template, generated };
