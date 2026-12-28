@@ -4,7 +4,6 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
-  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
@@ -41,7 +40,6 @@ import type {
   TransitionDto,
 } from './dto/orders.dto';
 import { detectImageMime } from '../kyc/image-type';
-import { $Enums } from '../generated/prisma/client';
 import {
   CLIENT_CANCELLABLE,
   findTransition,
@@ -52,15 +50,7 @@ import {
 } from './order-state-machine';
 import { parseStatusFilter } from './order-status-filter';
 import { computePricing } from './pricing';
-import { trackingLegFor } from './tracking';
-import { evaluateDriverCandidates } from './driver-candidates.util';
-import {
-  isLiveCustomerTrackingStatus,
-  isLocationFresh,
-} from '../tracking/tracking.constants';
-import { TrackingGateway } from '../tracking/tracking.gateway';
-import { OrderEtaService } from '../tracking/order-eta.service';
-import { MapboxDirectionsService } from '../tracking/mapbox-directions.service';
+import { assertCanView } from './order-access';
 
 const D = Prisma.Decimal;
 type Tx = Prisma.TransactionClient;
@@ -92,9 +82,6 @@ export class OrdersService {
     private readonly points: PointsService,
     private readonly loader: OrderLoader,
     private readonly realtime: OrderRealtimeNotifier,
-    @Optional() private readonly trackingGateway?: TrackingGateway,
-    @Optional() private readonly orderEta?: OrderEtaService,
-    @Optional() private readonly directions?: MapboxDirectionsService,
   ) {}
 
   // ------------------------------------------------------------------ Creación
@@ -631,146 +618,6 @@ export class OrdersService {
     // La web (Entregas) ve enseguida que la entrega ya tiene horario y puede asignarse.
     await this.notifyStatusChangedById(id);
     return scheduled;
-  }
-
-  async driverCandidates(
-    user: AuthUser,
-    id: string,
-    requestedLeg?: 'INBOUND' | 'OUTBOUND',
-  ) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-
-    const legKind: 'INBOUND' | 'OUTBOUND' =
-      requestedLeg ??
-      ([
-        'READY_FOR_DELIVERY',
-        'DELIVERY_ASSIGNED',
-        'OUT_FOR_DELIVERY',
-        'ARRIVED_FOR_DELIVERY',
-      ].includes(order.status)
-        ? 'OUTBOUND'
-        : 'INBOUND');
-
-    const targetLeg = order.legs.find((l) => l.kind === legKind) ?? order.legs[0];
-    if (!targetLeg) {
-      throw new NotFoundException('El pedido no tiene un tramo logístico válido.');
-    }
-
-    const [policy, facility, drivers] = await Promise.all([
-      this.policies.requireActive().catch(() => null),
-      this.prisma.facility.findUnique({
-        where: { id: order.facilityId },
-        select: { id: true, zoneId: true, latitude: true, longitude: true },
-      }),
-      this.prisma.driver.findMany({
-        where:
-          user.role === 'SUPERVISOR'
-            ? { facilityId: user.facilityId ?? '00000000-0000-0000-0000-000000000000' }
-            : { facilityId: order.facilityId },
-        include: {
-          user: { select: { name: true, phone: true } },
-          zones: { select: { zoneId: true } },
-          legs: {
-            where: {
-              status: { notIn: ['COMPLETED', 'CANCELLED'] },
-            },
-            orderBy: [{ scheduledDate: 'asc' }, { id: 'asc' }],
-            select: {
-              latitude: true,
-              longitude: true,
-            },
-          },
-        },
-        orderBy: { createdAt: 'asc' },
-      }),
-    ]);
-
-    if (!facility) {
-      throw new NotFoundException('La sede del pedido no existe.');
-    }
-
-    const targetCoord = {
-      lat: Number(targetLeg.latitude),
-      lng: Number(targetLeg.longitude),
-    };
-    const facilityCoord = {
-      lat: Number(facility.latitude),
-      lng: Number(facility.longitude),
-    };
-
-    const result = evaluateDriverCandidates(
-      drivers.map((d) => {
-        const live = this.trackingGateway?.getLatestDriverLocation(d.id);
-        return {
-          driverId: d.id,
-          name: d.user.name,
-          phone: d.user.phone,
-          vehicle: d.vehicle,
-          plate: d.plate,
-          status: d.status,
-          facilityId: d.facilityId,
-          authorizedZoneIds: d.zones.map((z) => z.zoneId),
-          lat: live?.lat ?? (d.latitude !== null ? Number(d.latitude) : null),
-          lng: live?.lng ?? (d.longitude !== null ? Number(d.longitude) : null),
-          locationAtMs: live
-            ? live.timestamp
-            : d.locationAt
-              ? d.locationAt.getTime()
-              : null,
-          activeStops: d.legs.map((l) => ({
-            lat: Number(l.latitude),
-            lng: Number(l.longitude),
-          })),
-          activeLegsCount: d.legs.length,
-        };
-      }),
-      {
-        facilityId: order.facilityId,
-        zoneId: facility.zoneId,
-        target: targetCoord,
-        facilityCoord,
-        enforceDriverLimit: Boolean(policy?.enforceDriverLimit),
-        driverLimit: policy?.driverLimit ?? null,
-      },
-    );
-
-    // Refinar ETA/distancia real con Mapbox Directions (cacheado 5 min) para los top 3 con GPS fresco.
-    if (this.directions) {
-      const topFresh = result.candidates.filter((c) => c.gpsFresh).slice(0, 3);
-      await Promise.all(
-        topFresh.map(async (cand) => {
-          const row = drivers.find((d) => d.id === cand.driverId);
-          if (!row) return;
-          const live = this.trackingGateway?.getLatestDriverLocation(row.id);
-          const lat = live?.lat ?? (row.latitude !== null ? Number(row.latitude) : null);
-          const lng = live?.lng ?? (row.longitude !== null ? Number(row.longitude) : null);
-          if (lat === null || lng === null) return;
-          try {
-            const route = await this.directions!.getRouteWithGeometry(
-              { latitude: lat, longitude: lng },
-              { latitude: targetCoord.lat, longitude: targetCoord.lng },
-              { originBearing: live?.heading },
-            );
-            if (route) {
-              cand.distanceMeters = Math.round(route.distanceMeters);
-              cand.etaSeconds = Math.round(route.durationSeconds);
-            }
-          } catch {
-            // Conserva estimación Haversine si Mapbox falla.
-          }
-        }),
-      );
-    }
-
-    return {
-      orderId: order.id,
-      leg: legKind,
-      facilityId: order.facilityId,
-      zoneId: facility.zoneId,
-      candidates: result.candidates,
-      excluded: result.excluded,
-    };
   }
 
   async cancel(user: AuthUser, id: string, dto: CancelOrderDto) {
@@ -1901,12 +1748,7 @@ export class OrdersService {
   }
 
   private assertCanView(user: AuthUser, order: FullOrder) {
-    const ok =
-      user.role === 'ADMIN' ||
-      (user.role === 'SUPERVISOR' && user.facilityId === order.facilityId) ||
-      (user.role === 'CLIENT' && order.customer.userId === user.id) ||
-      (user.role === 'DRIVER' && order.legs.some((l) => l.driver?.userId === user.id));
-    if (!ok) throw new NotFoundException('El pedido no existe.');
+    assertCanView(user, order);
   }
 
   // El chofer solo mueve el pedido mientras el tramo vigente esté asignado a él.
@@ -1925,104 +1767,6 @@ export class OrdersService {
 
   private loadOrder(id: string, db?: Pick<PrismaService, 'order'> | Tx) {
     return this.loader.load(id, db);
-  }
-
-  // ------------------------------------------------------------------ Seguimiento en vivo
-
-  // Vista táctica del pedido: tramo activo, dirección del cliente, sede y chofer con su
-  // última ubicación. Aplica la misma visibilidad que el detalle del pedido.
-  async tracking(user: AuthUser, id: string) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-    const activeLeg = trackingLegFor(order.status);
-    const leg = activeLeg ? order.legs.find((l) => l.kind === activeLeg) : undefined;
-    // Sin tramo activo se muestra la dirección de recogida del cliente.
-    const addressLeg = leg ?? order.legs.find((l) => l.kind === 'INBOUND')!;
-
-    const facility = await this.prisma.facility.findUniqueOrThrow({
-      where: { id: order.facilityId },
-      select: { id: true, name: true, address: true, latitude: true, longitude: true },
-    });
-    const driver = leg?.driverId
-      ? await this.prisma.driver.findUnique({
-          where: { id: leg.driverId },
-          include: { user: { select: { name: true, phone: true } } },
-        })
-      : null;
-
-    const live = driver ? this.trackingGateway?.getLatestDriverLocation(driver.id) : null;
-    const useLive = !!live && isLocationFresh(live.timestamp);
-    const driverLat = useLive
-      ? live.lat
-      : driver?.latitude === null || driver?.latitude === undefined
-        ? null
-        : Number(driver.latitude);
-    const driverLng = useLive
-      ? live.lng
-      : driver?.longitude === null || driver?.longitude === undefined
-        ? null
-        : Number(driver.longitude);
-    const driverLocationAt = useLive
-      ? new Date(live.timestamp).toISOString()
-      : driver?.locationAt
-        ? driver.locationAt.toISOString()
-        : null;
-
-    return {
-      orderId: order.id,
-      orderNumber: order.number,
-      status: order.status,
-      mode: order.mode,
-      activeLeg,
-      isLiveTrackingActive: isLiveCustomerTrackingStatus(order.status),
-      customerAddress: {
-        text: addressLeg.addressText,
-        latitude: Number(addressLeg.latitude),
-        longitude: Number(addressLeg.longitude),
-      },
-      facility: {
-        id: facility.id,
-        name: facility.name,
-        address: facility.address,
-        latitude: Number(facility.latitude),
-        longitude: Number(facility.longitude),
-      },
-      assignedDriver: driver
-        ? {
-            driverId: driver.id,
-            name: driver.user.name,
-            phone: driver.user.phone,
-            plate: driver.plate,
-            vehicle: driver.vehicle,
-            status: driver.status,
-            latitude: driverLat,
-            longitude: driverLng,
-            heading: useLive ? (live.heading ?? null) : null,
-            speed: useLive ? (live.speed ?? null) : null,
-            locationAt: driverLocationAt,
-          }
-        : null,
-    };
-  }
-
-  async route(user: AuthUser, id: string) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-    if (!this.orderEta) {
-      throw new BadRequestException('Servicio de rutas no disponible.');
-    }
-    this.orderEta.consumeUserBudget(user.id);
-    return this.orderEta.getRouteForOrder(id);
-  }
-
-  async eta(user: AuthUser, id: string) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-    if (!this.orderEta) {
-      throw new BadRequestException('Servicio de ETA no disponible.');
-    }
-    this.orderEta.consumeUserBudget(user.id);
-    return this.orderEta.getEtaForOrder(id);
   }
 
   async notifyStatusChangedById(orderId: string): Promise<void> {

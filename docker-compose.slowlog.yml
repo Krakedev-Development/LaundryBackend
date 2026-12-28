@@ -1,0 +1,5 @@
+# Override opcional para diagnosticar consultas lentas. Uso:
+#   docker compose -f docker-compose.yml -f docker-compose.slowlog.yml up -d
+services:
+  postgres:
+    command: postgres -c shared_preload_libraries=pg_stat_statements -c log_min_duration_statement=500 -c log_statement=none

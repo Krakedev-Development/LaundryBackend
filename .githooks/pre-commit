@@ -1,0 +1,30 @@
+#!/bin/sh
+# Hook opt-in: tipos y lint de los .ts en cola. Saltar con SKIP_HOOKS=1.
+
+if [ "$SKIP_HOOKS" = "1" ]; then
+  echo "pre-commit: omitido (SKIP_HOOKS=1)."
+  exit 0
+fi
+
+files=$(git diff --cached --name-only --diff-filter=ACM | grep -E '^(src|test)/.*\.ts$')
+
+if [ -z "$files" ]; then
+  exit 0
+fi
+
+echo "pre-commit: verificando tipos..."
+if ! pnpm typecheck; then
+  echo "pre-commit: fallo la verificacion de tipos. Corrige los errores o usa SKIP_HOOKS=1 para saltarla." >&2
+  exit 1
+fi
+
+if grep -q '"lint"' package.json; then
+  echo "pre-commit: ejecutando eslint sobre los archivos en cola..."
+  # shellcheck disable=SC2086
+  if ! echo "$files" | xargs pnpm exec eslint; then
+    echo "pre-commit: eslint encontro errores. Corrigelos o usa SKIP_HOOKS=1 para saltarlo." >&2
+    exit 1
+  fi
+fi
+
+exit 0

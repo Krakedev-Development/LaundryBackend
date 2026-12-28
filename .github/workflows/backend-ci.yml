@@ -1,0 +1,76 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: laundry
+          POSTGRES_PASSWORD: laundry_ci_password
+          POSTGRES_DB: laundry
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U laundry -d laundry"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    # Valores de prueba, no son secretos. El usuario de la base es superusuario para que
+    # scripts/prepare-test-db.mjs pueda ejecutar CREATE DATABASE "<DB>_test".
+    env:
+      NODE_ENV: test
+      PORT: 4000
+      DATABASE_URL: postgresql://laundry:laundry_ci_password@localhost:5432/laundry?schema=public
+      THROTTLE_LIMIT: 100000
+      THROTTLE_TTL_SECONDS: 60
+      AUTH_THROTTLE_LIMIT: 100000
+      JWT_ACCESS_SECRET: ci-test-access-secret-0123456789-abcdefghij
+      JWT_ACCESS_TTL_SECONDS: 900
+      JWT_REFRESH_SECRET: ci-test-refresh-secret-9876543210-jihgfedcba
+      JWT_REFRESH_TTL_SECONDS: 3600
+      HANDOFF_HMAC_SECRET: ci-test-handoff-secret-abcdefghij-0123456789
+      KYC_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Activar pnpm (versión de packageManager)
+        run: corepack enable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Generar cliente de Prisma
+        run: pnpm prisma:generate
+
+      - name: Tipos
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Pruebas unitarias
+        run: pnpm test
+
+      - name: Pruebas e2e
+        run: pnpm test:e2e

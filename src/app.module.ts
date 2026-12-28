@@ -30,6 +30,7 @@ import { DriversModule } from './drivers/drivers.module';
 import { TrackingModule } from './tracking/tracking.module';
 import { ReportsModule } from './reports/reports.module';
 import { MaintenanceModule } from './maintenance/maintenance.module';
+import { HealthModule } from './health/health.module';
 
 @Module({
   imports: [
@@ -80,6 +81,7 @@ import { MaintenanceModule } from './maintenance/maintenance.module';
     TrackingModule,
     ReportsModule,
     MaintenanceModule,
+    HealthModule,
   ],
   providers: [
     // Orden: límite de tasa, autenticación, autorización por rol.

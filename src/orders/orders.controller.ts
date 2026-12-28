@@ -37,10 +37,16 @@ import {
   VersionedDto,
 } from './dto/orders.dto';
 import { MAX_TRANSFER_PROOF_BYTES, OrdersService } from './orders.service';
+import { OrderTrackingQueryService } from './order-tracking-query.service';
+import { DriverCandidatesService } from './driver-candidates.service';
 
 @Controller('orders')
 export class OrdersController {
-  constructor(private readonly orders: OrdersService) {}
+  constructor(
+    private readonly orders: OrdersService,
+    private readonly trackingQuery: OrderTrackingQueryService,
+    private readonly driverCandidatesService: DriverCandidatesService,
+  ) {}
 
   // Idempotency-Key opcional: un reintento con la misma clave devuelve el pedido ya creado.
   @Roles('CLIENT')
@@ -80,7 +86,7 @@ export class OrdersController {
   @Roles('CLIENT', 'ADMIN', 'SUPERVISOR', 'DRIVER')
   @Get(':id/tracking')
   tracking(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
-    return this.orders.tracking(user, id);
+    return this.trackingQuery.tracking(user, id);
   }
 
   // El origen de la ruta es siempre la última posición conocida del chofer. Las coordenadas
@@ -89,13 +95,13 @@ export class OrdersController {
   @Roles('CLIENT', 'ADMIN', 'SUPERVISOR', 'DRIVER')
   @Get(':id/route')
   route(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
-    return this.orders.route(user, id);
+    return this.trackingQuery.route(user, id);
   }
 
   @Roles('CLIENT', 'ADMIN', 'SUPERVISOR', 'DRIVER')
   @Get(':id/eta')
   eta(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
-    return this.orders.eta(user, id);
+    return this.trackingQuery.eta(user, id);
   }
 
   @Post(':id/transitions')
@@ -116,7 +122,7 @@ export class OrdersController {
   ) {
     const normalizedLeg =
       leg === 'OUTBOUND' ? 'OUTBOUND' : leg === 'INBOUND' ? 'INBOUND' : undefined;
-    return this.orders.driverCandidates(user, id, normalizedLeg);
+    return this.driverCandidatesService.driverCandidates(user, id, normalizedLeg);
   }
 
   @Roles('ADMIN', 'SUPERVISOR')
