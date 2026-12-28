@@ -3,7 +3,6 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
-  Logger,
   NotFoundException,
   Optional,
   UnprocessableEntityException,
@@ -58,7 +57,6 @@ import { evaluateDriverCandidates } from './driver-candidates.util';
 import {
   isLiveCustomerTrackingStatus,
   isLocationFresh,
-  liveTrackingLegFor,
 } from '../tracking/tracking.constants';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { OrderEtaService } from '../tracking/order-eta.service';
@@ -68,48 +66,9 @@ const D = Prisma.Decimal;
 type Tx = Prisma.TransactionClient;
 export const MAX_TRANSFER_PROOF_BYTES = 6 * 1024 * 1024;
 
-const TRANSFER_PROOF_SELECT = {
-  id: true,
-  orderId: true,
-  customerId: true,
-  amount: true,
-  referenceNumber: true,
-  status: true,
-  mimeType: true,
-  sizeBytes: true,
-  rejectionReason: true,
-  reviewedById: true,
-  reviewedAt: true,
-  createdAt: true,
-} satisfies Prisma.TransferProofSelect;
-
-const ORDER_INCLUDE = {
-  items: {
-    include: {
-      garment: { select: { id: true, name: true, icon: true } },
-      service: { select: { id: true, name: true } },
-    },
-  },
-  extras: {
-    include: {
-      extra: { select: { id: true, name: true } },
-    },
-  },
-  legs: { include: { slot: true, driver: { select: { userId: true } } }, orderBy: { kind: 'asc' } },
-  events: { orderBy: { createdAt: 'asc' } },
-  transferProofs: { select: TRANSFER_PROOF_SELECT, orderBy: { createdAt: 'desc' } },
-  weightTier: { select: { id: true, name: true } },
-  facility: { select: { id: true, name: true, address: true } },
-  customer: {
-    select: {
-      id: true,
-      userId: true,
-      membershipPlan: { select: { id: true, name: true } },
-      user: { select: { name: true, email: true, phone: true } },
-    },
-  },
-} satisfies Prisma.OrderInclude;
-export type FullOrder = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
+import { OrderLoader, TRANSFER_PROOF_SELECT, type FullOrder } from './order-loader';
+import { OrderRealtimeNotifier } from './order-realtime-notifier';
+export type { FullOrder } from './order-loader';
 
 const GATE_OWNER: Record<Exclude<Gate, 'NONE'>, string> = {
   PAYMENT: 'pago',
@@ -119,99 +78,10 @@ const GATE_OWNER: Record<Exclude<Gate, 'NONE'>, string> = {
   ADJUSTMENT: 'ajustes de precio',
 };
 
-const EXPIRY_BATCH_SIZE = 200;
-// Tope alto a propósito: el cursor se reinicia en cada corrida, así que un tope bajo dejaría sin
-// revisar a los pedidos de id mayor si hubiera muchos asignados con franja de hoy o ayer.
-const EXPIRY_MAX_BATCHES_PER_RUN = 50;
-
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
 @Injectable()
 export class OrdersService {
-  private expiryTimer?: ReturnType<typeof setInterval>;
-  private expiryRunning = false;
-  onApplicationBootstrap() {
-    if (process.env.ORDER_EXPIRY_JOB === 'off') return;
-    const run = () => void this.releaseExpiredDriverAssignments().catch(error => new Logger('OrderExpiry').error(error));
-    run();
-    this.expiryTimer = setInterval(run, 30_000);
-    this.expiryTimer.unref();
-  }
-  onModuleDestroy() { if (this.expiryTimer) clearInterval(this.expiryTimer); }
-
-  /** No interrumpe recorridos iniciados ni libera reservas o pagos. */
-  async releaseExpiredDriverAssignments() {
-    if (this.expiryRunning) return;
-    this.expiryRunning = true;
-    try {
-      const policy = await this.policies.requireActive();
-      // Ninguna franja con fecha local posterior a "mañana UTC" puede haber terminado en ninguna zona
-      // horaria (UTC-12 a UTC+14), por lo que el prefiltro por fecha nunca descarta un pedido vencido.
-      const tomorrowUtc = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1));
-      let lastId: string | undefined;
-      for (let batch = 0; batch < EXPIRY_MAX_BATCHES_PER_RUN; batch++) {
-        const orders = await this.prisma.order.findMany({
-          where: {
-            status: { in: ['PICKUP_ASSIGNED', 'DELIVERY_ASSIGNED'] },
-            legs: { some: { status: 'SCHEDULED', driverId: { not: null }, slotId: { not: null }, slot: { date: { lte: tomorrowUtc } } } },
-            ...(lastId ? { id: { gt: lastId } } : {}),
-          },
-          select: {
-            id: true,
-            number: true,
-            status: true,
-            version: true,
-            legs: { select: { id: true, kind: true, status: true, driverId: true, driver: { select: { userId: true } }, slot: { select: { date: true, endTime: true } } } },
-          },
-          orderBy: { id: 'asc' },
-          take: EXPIRY_BATCH_SIZE,
-        });
-        if (!orders.length) break;
-        lastId = orders[orders.length - 1].id;
-        await this.releaseExpiredBatch(orders, policy.timezone);
-        if (orders.length < EXPIRY_BATCH_SIZE) break;
-      }
-    } finally { this.expiryRunning = false; }
-  }
-
-  /**
-   * El guard de versión (`version` + `status` en el updateMany) evita la doble escritura cuando
-   * varias réplicas barren el mismo pedido: solo una consigue actualizar la fila y las demás la omiten.
-   */
-  private async releaseExpiredBatch(
-    orders: Array<{
-      id: string;
-      number: number | string;
-      status: OrderStatus;
-      version: number;
-      legs: Array<{
-        id: string;
-        kind: 'INBOUND' | 'OUTBOUND';
-        status: string;
-        driverId: string | null;
-        driver: { userId: string } | null;
-        slot: { date: Date; endTime: string } | null;
-      }>;
-    }>,
-    timezone: string,
-  ) {
-    for (const order of orders) {
-      const kind = order.status === 'PICKUP_ASSIGNED' ? 'INBOUND' : 'OUTBOUND';
-      const leg = order.legs.find(item => item.kind === kind);
-      if (!leg?.driverId || !leg.driver || leg.status !== 'SCHEDULED' || !leg.slot || !slotHasEnded(leg.slot, timezone)) continue;
-      const userId = leg.driver.userId;
-      const status = kind === 'INBOUND' ? 'CONFIRMED' : 'READY_FOR_DELIVERY';
-      const updated = await this.prisma.$transaction(async tx => {
-        const result = await tx.order.updateMany({ where: { id: order.id, version: order.version, status: order.status }, data: { status, version: { increment: 1 } } });
-        if (!result.count) return null;
-        await tx.fulfillmentLeg.update({ where: { id: leg.id }, data: { driverId: null } });
-        await tx.orderEvent.create({ data: { orderId: order.id, status, title: 'Asignación retirada por horario vencido', description: 'La sede debe reprogramar y asignar nuevamente el servicio.' } });
-        await this.notifications.notifyUser(tx, userId, { orderId: order.id, category: 'ORDER_STATUS', title: 'Servicio retirado por horario vencido', body: 'La franja del pedido #' + order.number + ' terminó. Se retiró de tu bandeja; la sede coordinará la reprogramación.', data: { type: 'ORDER_ASSIGNMENT_EXPIRED', orderId: order.id, leg: kind } });
-        return this.loadOrder(order.id, tx);
-      });
-      if (updated) this.notifyOrderRealtimeStatus(updated, [userId]);
-    }
-  }
   constructor(
     private readonly prisma: PrismaService,
     private readonly policies: PolicyService,
@@ -220,6 +90,8 @@ export class OrdersService {
     private readonly wallet: WalletService,
     private readonly notifications: NotificationsService,
     private readonly points: PointsService,
+    private readonly loader: OrderLoader,
+    private readonly realtime: OrderRealtimeNotifier,
     @Optional() private readonly trackingGateway?: TrackingGateway,
     @Optional() private readonly orderEta?: OrderEtaService,
     @Optional() private readonly directions?: MapboxDirectionsService,
@@ -2051,10 +1923,8 @@ export class OrdersService {
       );
   }
 
-  private async loadOrder(id: string, db: Pick<PrismaService, 'order'> | Tx = this.prisma) {
-    const order = await db.order.findUnique({ where: { id }, include: ORDER_INCLUDE });
-    if (!order) throw new NotFoundException('El pedido no existe.');
-    return order;
+  private loadOrder(id: string, db?: Pick<PrismaService, 'order'> | Tx) {
+    return this.loader.load(id, db);
   }
 
   // ------------------------------------------------------------------ Seguimiento en vivo
@@ -2161,35 +2031,7 @@ export class OrdersService {
   }
 
   private notifyOrderRealtimeStatus(order: FullOrder, extraDriverUserIds: string[] = []): void {
-    const activeLeg = liveTrackingLegFor(order.status);
-    const driverUserIds = [
-      ...new Set([
-        ...order.legs
-          .map((l) => l.driver?.userId)
-          .filter((uid): uid is string => typeof uid === 'string'),
-        ...extraDriverUserIds,
-      ]),
-    ];
-
-    this.trackingGateway?.emitOrderStatusChanged({
-      orderId: order.id,
-      orderNumber: order.number,
-      facilityId: order.facilityId,
-      status: order.status,
-      activeLeg,
-      customerUserId: order.customer.userId,
-      driverUserIds,
-      updatedAt: new Date().toISOString(),
-    });
-    this.orderEta?.syncTrackingForStatus(order.id, order.status);
-    // Iniciar recorrido pone al chofer En servicio; al cerrar el tramo vuelve a Disponible.
-    void this.trackingGateway
-      ?.reconcileDriverStatusesForUsers(driverUserIds)
-      .catch((error: unknown) =>
-        new Logger('OrderRealtime').error(
-          'No se pudo reconciliar el estado de los choferes: ' + (error instanceof Error ? error.message : 'error desconocido'),
-        ),
-      );
+    this.realtime.notifyOrderRealtimeStatus(order, extraDriverUserIds);
   }
 
   private view(order: FullOrder) {

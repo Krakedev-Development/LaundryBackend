@@ -1,4 +1,4 @@
-import { OrdersService } from "../../src/orders/orders.service";
+import { OrderAssignmentExpiryJob } from "../../src/orders/order-assignment-expiry.job";
 import assert from 'node:assert/strict';
 import { after, before, it } from 'node:test';
 import { bearer, bootApp, createUser, login, type TestApp } from '../helpers';
@@ -203,7 +203,7 @@ for (const kind of ['INBOUND', 'OUTBOUND'] as const) it('retira automáticamente
   const leg = await t.prisma.fulfillmentLeg.findFirstOrThrow({ where: { orderId: id, kind } });
   await expire(leg.slotId!);
   const userId = (await t.prisma.driver.findUniqueOrThrow({ where: { id: w.driverId } })).userId;
-  const service = t.app.get(OrdersService);
+  const service = t.app.get(OrderAssignmentExpiryJob);
   await service.releaseExpiredDriverAssignments();
   await service.releaseExpiredDriverAssignments();
   const current = await t.prisma.order.findUniqueOrThrow({ where: { id } });

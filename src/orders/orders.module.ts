@@ -6,6 +6,9 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { PointsModule } from '../points/points.module';
 import { OrdersController } from './orders.controller';
 import { OrdersService } from './orders.service';
+import { OrderLoader } from './order-loader';
+import { OrderRealtimeNotifier } from './order-realtime-notifier';
+import { OrderAssignmentExpiryJob } from './order-assignment-expiry.job';
 
 @Module({
   imports: [
@@ -16,7 +19,7 @@ import { OrdersService } from './orders.service';
     PointsModule,
   ],
   controllers: [OrdersController],
-  providers: [OrdersService],
+  providers: [OrdersService, OrderLoader, OrderRealtimeNotifier, OrderAssignmentExpiryJob],
   exports: [OrdersService],
 })
 export class OrdersModule {}
