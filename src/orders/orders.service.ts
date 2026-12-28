@@ -51,6 +51,7 @@ import {
   TRANSITIONS,
   type Gate,
 } from './order-state-machine';
+import { parseStatusFilter } from './order-status-filter';
 import { computePricing } from './pricing';
 import { trackingLegFor } from './tracking';
 import { evaluateDriverCandidates } from './driver-candidates.util';
@@ -512,7 +513,7 @@ export class OrdersService {
     const page = q.page ?? 1;
     const pageSize = Math.min(q.pageSize ?? 20, 100);
     const where: Prisma.OrderWhereInput = {
-      ...(q.status ? { status: this.parseStatus(q.status) } : {}),
+      ...(q.status ? { status: parseStatusFilter(q.status) } : {}),
       ...(await this.scopeFilter(user)),
     };
     const [total, rows] = await Promise.all([
@@ -1959,14 +1960,6 @@ export class OrdersService {
       throw new NotFoundException('La promoción no existe.');
     }
     return promo;
-  }
-
-  // Todos los estados del modelo, también los que no salen de una transición (INCIDENT,
-  // CANCELLED): la sede necesita listar los pedidos retenidos.
-  private parseStatus(s: string): OrderStatus {
-    if (!(Object.values($Enums.OrderStatus) as string[]).includes(s))
-      throw new BadRequestException('Estado desconocido.');
-    return s as OrderStatus;
   }
 
   private async scopeFilter(user: AuthUser): Promise<Prisma.OrderWhereInput> {
