@@ -1083,7 +1083,7 @@ export class OrdersService {
         category: 'ORDER_STATUS',
         title: 'Recogida reprogramada',
         body: deliveryTooEarly
-          ? `Programamos una nueva recogida para el ${when}. Elige de nuevo el horario de entrega.`
+            ? `Programamos una nueva recogida para el ${when}. La sede coordinará el nuevo horario de entrega.`
           : `Programamos una nueva recogida para el ${when}.`,
       });
       await tx.auditLog.create({
@@ -1141,8 +1141,13 @@ export class OrdersService {
       if (expired)
         throw new ForbiddenException('La franja ya venció. Administración o supervisión debe reprogramarla desde la sede.');
     }
-    if (user.role !== 'CLIENT' && !expired)
-      throw new ForbiddenException('La sede solo puede sustituir una franja vencida desde esta acción.');
+    const missingOutbound = !isInbound && !leg.slotId && !leg.slot && ([
+      'AT_FACILITY', 'WEIGHING', 'INSPECTION', 'PRICING_PENDING',
+      'CUSTOMER_APPROVAL_PENDING', 'IN_PROCESS', 'QUALITY_CONTROL',
+      'READY_FOR_DELIVERY', 'READY_FOR_PICKUP', 'DELIVERY_ASSIGNED',
+    ] as OrderStatus[]).includes(order.status);
+    if (user.role !== 'CLIENT' && !expired && !missingOutbound)
+      throw new ForbiddenException('La sede solo puede sustituir una franja vencida o programar una salida sin horario mientras el pedido está en planta.');
     if (user.role !== 'CLIENT' && dto.addressId)
       throw new BadRequestException('Esta acción conserva la dirección del cliente.');
     if (expired && dto.slotId === leg.slotId)
