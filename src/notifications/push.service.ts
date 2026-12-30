@@ -1,5 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { mapWithConcurrency } from '../common/concurrency';
+import { retryWithBackoff } from '../common/retry';
 import { PrismaService } from '../prisma/prisma.service';
 
 export interface ExpoPushMessage {
@@ -22,6 +24,22 @@ export interface ExpoPushTicket {
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 const EXPO_PUSH_TOKEN_RE = /^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/;
 const EXPO_BATCH_SIZE = 100;
+const EXPO_BATCH_CONCURRENCY = 3;
+const EXPO_DEFAULT_TIMEOUT_MS = 10_000;
+const EXPO_MAX_ATTEMPTS = 3;
+const EXPO_RETRY_BASE_MS = 500;
+const EXPO_RETRY_MAX_MS = 5_000;
+
+const isRetryableStatus = (status: number): boolean => status === 429 || status >= 500;
+
+function retryAfterMs(res: Response): number | undefined {
+  const header = res.headers.get('retry-after');
+  if (!header) return undefined;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const date = Date.parse(header);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+}
 
 export function isExpoPushToken(token: string): boolean {
   return EXPO_PUSH_TOKEN_RE.test(token.trim());
@@ -53,30 +71,55 @@ export class PushService {
       ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
     };
 
-    const tickets: ExpoPushTicket[] = [];
+    const timeoutMs = this.config.get<number>('EXPO_PUSH_TIMEOUT_MS') ?? EXPO_DEFAULT_TIMEOUT_MS;
+    const batches: ExpoPushMessage[][] = [];
     for (let i = 0; i < messages.length; i += EXPO_BATCH_SIZE) {
-      const batch = messages.slice(i, i + EXPO_BATCH_SIZE);
-      try {
-        const res = await fetch(EXPO_PUSH_URL, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(batch),
-        });
-        if (!res.ok) {
-          this.logger.warn(`Expo Push API respondió ${res.status}`);
-          continue;
-        }
-        const json = (await res.json()) as { data?: ExpoPushTicket[] };
-        if (Array.isArray(json.data)) {
-          tickets.push(...json.data);
-        }
-      } catch (err) {
-        this.logger.warn(
-          `Error enviando push a Expo: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+      batches.push(messages.slice(i, i + EXPO_BATCH_SIZE));
     }
-    return tickets;
+    const perBatch = await mapWithConcurrency(batches, EXPO_BATCH_CONCURRENCY, (batch) =>
+      this.sendBatch(batch, headers, timeoutMs),
+    );
+    return perBatch.flat();
+  }
+
+  // Devuelve siempre un ticket por mensaje y en el mismo orden (sendToUsers los empareja por
+  // índice); si el lote falla, sus mensajes quedan con un ticket de error sin detalle de token.
+  private async sendBatch(
+    batch: ExpoPushMessage[],
+    headers: Record<string, string>,
+    timeoutMs: number,
+  ): Promise<ExpoPushTicket[]> {
+    const failed = (message: string): ExpoPushTicket[] =>
+      batch.map(() => ({ status: 'error', message }));
+    try {
+      const res = await retryWithBackoff(
+        () =>
+          fetch(EXPO_PUSH_URL, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(batch),
+            signal: AbortSignal.timeout(timeoutMs),
+          }),
+        {
+          maxAttempts: EXPO_MAX_ATTEMPTS,
+          baseDelayMs: EXPO_RETRY_BASE_MS,
+          maxDelayMs: EXPO_RETRY_MAX_MS,
+          shouldRetry: (outcome) => 'error' in outcome || isRetryableStatus(outcome.result.status),
+          retryAfterMs: (outcome) => ('result' in outcome ? retryAfterMs(outcome.result) : undefined),
+        },
+      );
+      if (!res.ok) {
+        this.logger.warn(`Expo Push API respondió ${res.status}`);
+        return failed(`Expo respondió ${res.status}`);
+      }
+      const json = (await res.json()) as { data?: ExpoPushTicket[] };
+      if (!Array.isArray(json.data)) return failed('Respuesta de Expo sin tickets');
+      return batch.map((_, i) => json.data?.[i] ?? { status: 'error', message: 'Ticket ausente' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Error enviando push a Expo: ${message}`);
+      return failed(message);
+    }
   }
 
   async sendToUsers(

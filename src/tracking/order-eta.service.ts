@@ -90,6 +90,7 @@ export class OrderEtaService implements OnModuleInit, OnModuleDestroy {
     if (this.sweeping) return 0;
     this.sweeping = true;
     try {
+      this.pruneQueryBudgets();
       const orders = await this.prisma.order.findMany({
         where: {
           status: { in: [...CUSTOMER_LIVE_TRACKING_STATUSES] },
@@ -106,6 +107,15 @@ export class OrderEtaService implements OnModuleInit, OnModuleDestroy {
       return 0;
     } finally {
       this.sweeping = false;
+    }
+  }
+
+  // Quita a los usuarios sin consultas dentro de la ventana (no afectan el límite).
+  private pruneQueryBudgets(now = Date.now()): void {
+    for (const [userId, queries] of this.queriesByUser) {
+      if (!queries.some((at) => now - at < TRACKING_BUDGET_WINDOW_MS)) {
+        this.queriesByUser.delete(userId);
+      }
     }
   }
 

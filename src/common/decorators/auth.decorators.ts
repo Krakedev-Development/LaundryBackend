@@ -3,7 +3,7 @@ import {
   ExecutionContext,
   SetMetadata,
 } from '@nestjs/common';
-import type { UserRole, UserStatus } from '../../generated/prisma/client';
+import type { KycStatus, UserRole, UserStatus } from '../../generated/prisma/client';
 
 export const IS_PUBLIC = 'isPublic';
 export const Public = () => SetMetadata(IS_PUBLIC, true);
@@ -21,6 +21,8 @@ export interface AuthUser {
   role: UserRole;
   status: UserStatus;
   facilityId: string | null;
+  // Solo se informa para clientes con ficha de Customer; evita una consulta extra en KycGuard.
+  kycStatus?: KycStatus;
 }
 
 export const CurrentUser = createParamDecorator(

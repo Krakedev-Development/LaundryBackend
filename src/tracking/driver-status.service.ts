@@ -1,5 +1,12 @@
-import { BadRequestException, ConflictException, Injectable, UnprocessableEntityException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import type { Prisma } from '../generated/prisma/client';
+import { mapWithConcurrency } from '../common/concurrency';
 import { PolicyService } from '../policy/policy.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -32,6 +39,8 @@ const DRIVER_SELECT = {
   _count: { select: { legs: { where: { status: { in: [...SERVICE_LEG_STATUSES] } } } } },
 } satisfies Prisma.DriverSelect;
 
+const SWEEP_CONCURRENCY = 10;
+
 type DriverRow = Prisma.DriverGetPayload<{ select: typeof DRIVER_SELECT }>;
 
 /**
@@ -40,6 +49,8 @@ type DriverRow = Prisma.DriverGetPayload<{ select: typeof DRIVER_SELECT }>;
  */
 @Injectable()
 export class DriverStatusService {
+  private readonly logger = new Logger(DriverStatusService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly policies: PolicyService,
@@ -81,29 +92,34 @@ export class DriverStatusService {
     });
     if (!drivers.length) return [];
     const timezone = await this.timezone();
-    const changes: AppliedDriverStatus[] = [];
-    for (const d of drivers) {
-      const hasServiceLeg = d._count.legs > 0;
-      let change: DriverStatusChange | null = automaticStatusChange({
-        status: d.status,
-        hasServiceLeg,
-        facilityOpen: isFacilityOpen(d.facility.openingHours, timezone, now),
-      });
-      if (
-        !change &&
-        shouldPauseForSignal({
+    const results = await mapWithConcurrency(drivers, SWEEP_CONCURRENCY, async (d) => {
+      try {
+        const hasServiceLeg = d._count.legs > 0;
+        let change: DriverStatusChange | null = automaticStatusChange({
           status: d.status,
           hasServiceLeg,
-          lastSignalMs: lastSignalMs(d),
-          statusChangedAtMs: d.statusChangedAt?.getTime() ?? null,
-          now: now.getTime(),
-        })
-      )
-        change = { status: 'BREAK', reason: 'CONNECTION_LOST' };
-      const applied = change && (await this.apply(d, change, now));
-      if (applied) changes.push(applied);
-    }
-    return changes;
+          facilityOpen: isFacilityOpen(d.facility.openingHours, timezone, now),
+        });
+        if (
+          !change &&
+          shouldPauseForSignal({
+            status: d.status,
+            hasServiceLeg,
+            lastSignalMs: lastSignalMs(d),
+            statusChangedAtMs: d.statusChangedAt?.getTime() ?? null,
+            now: now.getTime(),
+          })
+        )
+          change = { status: 'BREAK', reason: 'CONNECTION_LOST' };
+        return change ? await this.apply(d, change, now) : null;
+      } catch (err: unknown) {
+        this.logger.warn(
+          `Revisión de estado falló para el chofer ${d.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return null;
+      }
+    });
+    return results.filter((applied): applied is AppliedDriverStatus => applied !== null);
   }
 
   /** El chofer se conecta (Disponible) o se desconecta. Devuelve el cambio, si lo hubo. */

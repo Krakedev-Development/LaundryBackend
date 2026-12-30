@@ -71,6 +71,20 @@ Pendiente: despacho avanzado (reasignación, zonas de chofer, ubicación en vivo
 
 `pnpm test` (unitarias) y `pnpm test:e2e` (contra la base `<DB>_test`, que se crea y migra sola; nunca toca la de desarrollo). Usan el runner nativo de Node sobre el código compilado. `pnpm test:all` ejecuta ambas.
 
+## Calidad y operación
+
+- Lint: `pnpm lint` (ESLint). Se ejecuta también en CI.
+- Hooks de Git (opcionales): `.githooks/pre-commit` ejecuta `pnpm typecheck` y, si existe el script `lint`, ESLint sobre los `.ts` en cola de `src/` y `test/`. Activar: `git config core.hooksPath .githooks`. Desactivar: `git config --unset core.hooksPath`. Para saltarlo una vez: `SKIP_HOOKS=1 git commit ...`.
+- CI: `.github/workflows/backend-ci.yml` (GitHub Actions, con PostgreSQL 17) corre typecheck, lint, `pnpm test` y `pnpm test:e2e` en cada push y pull request a `master` o `main`.
+- Salud: `GET /api/v1/health/live` (el proceso responde) y `GET /api/v1/health/ready` (consulta la base con un tiempo máximo de 2 s; responde 503 si no contesta). Son públicas y están exentas del límite de solicitudes.
+- Pruebas de carga: ver [load/README.md](load/README.md) (k6, solo contra desarrollo o pruebas).
+- Consultas lentas (opcional): `docker compose -f docker-compose.yml -f docker-compose.slowlog.yml up -d`. Esto reinicia el contenedor de PostgreSQL (los datos del volumen se conservan). Registra en el log las consultas de más de 500 ms y carga `pg_stat_statements`. Una vez, en la base: `CREATE EXTENSION IF NOT EXISTS pg_stat_statements;`. Consulta de ejemplo:
+
+  ```sql
+  SELECT calls, round(mean_exec_time::numeric, 1) AS media_ms, round(total_exec_time::numeric) AS total_ms, left(query, 120) AS consulta
+  FROM pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 10;
+  ```
+
 ## Convenciones
 
 Para dividir las franjas largas de una sede existente: `pnpm db:slots:split <facilityId>`.

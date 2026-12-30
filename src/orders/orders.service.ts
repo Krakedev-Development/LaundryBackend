@@ -3,9 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
-  Logger,
   NotFoundException,
-  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators/auth.decorators';
@@ -42,7 +40,6 @@ import type {
   TransitionDto,
 } from './dto/orders.dto';
 import { detectImageMime } from '../kyc/image-type';
-import { $Enums } from '../generated/prisma/client';
 import {
   CLIENT_CANCELLABLE,
   findTransition,
@@ -51,64 +48,17 @@ import {
   TRANSITIONS,
   type Gate,
 } from './order-state-machine';
+import { parseStatusFilter } from './order-status-filter';
 import { computePricing } from './pricing';
-import { trackingLegFor } from './tracking';
-import { evaluateDriverCandidates } from './driver-candidates.util';
-import {
-  isLiveCustomerTrackingStatus,
-  isLocationFresh,
-  liveTrackingLegFor,
-} from '../tracking/tracking.constants';
-import { TrackingGateway } from '../tracking/tracking.gateway';
-import { OrderEtaService } from '../tracking/order-eta.service';
-import { MapboxDirectionsService } from '../tracking/mapbox-directions.service';
+import { assertCanView } from './order-access';
 
 const D = Prisma.Decimal;
 type Tx = Prisma.TransactionClient;
 export const MAX_TRANSFER_PROOF_BYTES = 6 * 1024 * 1024;
 
-const TRANSFER_PROOF_SELECT = {
-  id: true,
-  orderId: true,
-  customerId: true,
-  amount: true,
-  referenceNumber: true,
-  status: true,
-  mimeType: true,
-  sizeBytes: true,
-  rejectionReason: true,
-  reviewedById: true,
-  reviewedAt: true,
-  createdAt: true,
-} satisfies Prisma.TransferProofSelect;
-
-const ORDER_INCLUDE = {
-  items: {
-    include: {
-      garment: { select: { id: true, name: true, icon: true } },
-      service: { select: { id: true, name: true } },
-    },
-  },
-  extras: {
-    include: {
-      extra: { select: { id: true, name: true } },
-    },
-  },
-  legs: { include: { slot: true, driver: { select: { userId: true } } }, orderBy: { kind: 'asc' } },
-  events: { orderBy: { createdAt: 'asc' } },
-  transferProofs: { select: TRANSFER_PROOF_SELECT, orderBy: { createdAt: 'desc' } },
-  weightTier: { select: { id: true, name: true } },
-  facility: { select: { id: true, name: true, address: true } },
-  customer: {
-    select: {
-      id: true,
-      userId: true,
-      membershipPlan: { select: { id: true, name: true } },
-      user: { select: { name: true, email: true, phone: true } },
-    },
-  },
-} satisfies Prisma.OrderInclude;
-export type FullOrder = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
+import { OrderLoader, TRANSFER_PROOF_SELECT, type FullOrder } from './order-loader';
+import { OrderRealtimeNotifier } from './order-realtime-notifier';
+export type { FullOrder } from './order-loader';
 
 const GATE_OWNER: Record<Exclude<Gate, 'NONE'>, string> = {
   PAYMENT: 'pago',
@@ -122,42 +72,6 @@ const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
 @Injectable()
 export class OrdersService {
-  private expiryTimer?: ReturnType<typeof setInterval>;
-  private expiryRunning = false;
-  onApplicationBootstrap() {
-    if (process.env.ORDER_EXPIRY_JOB === 'off') return;
-    const run = () => void this.releaseExpiredDriverAssignments().catch(error => new Logger('OrderExpiry').error(error));
-    run();
-    this.expiryTimer = setInterval(run, 30_000);
-    this.expiryTimer.unref();
-  }
-  onModuleDestroy() { if (this.expiryTimer) clearInterval(this.expiryTimer); }
-
-  /** No interrumpe recorridos iniciados ni libera reservas o pagos. */
-  async releaseExpiredDriverAssignments() {
-    if (this.expiryRunning) return;
-    this.expiryRunning = true;
-    try {
-      const policy = await this.policies.requireActive();
-      const orders = await this.prisma.order.findMany({ where: { status: { in: ['PICKUP_ASSIGNED', 'DELIVERY_ASSIGNED'] } }, include: ORDER_INCLUDE });
-      for (const order of orders) {
-        const kind = order.status === 'PICKUP_ASSIGNED' ? 'INBOUND' : 'OUTBOUND';
-        const leg = order.legs.find(item => item.kind === kind);
-        if (!leg?.driverId || !leg.driver || leg.status !== 'SCHEDULED' || !leg.slot || !slotHasEnded(leg.slot, policy.timezone)) continue;
-        const userId = leg.driver.userId;
-        const status = kind === 'INBOUND' ? 'CONFIRMED' : 'READY_FOR_DELIVERY';
-        const updated = await this.prisma.$transaction(async tx => {
-          const result = await tx.order.updateMany({ where: { id: order.id, version: order.version, status: order.status }, data: { status, version: { increment: 1 } } });
-          if (!result.count) return null;
-          await tx.fulfillmentLeg.update({ where: { id: leg.id }, data: { driverId: null } });
-          await tx.orderEvent.create({ data: { orderId: order.id, status, title: 'Asignación retirada por horario vencido', description: 'La sede debe reprogramar y asignar nuevamente el servicio.' } });
-          await this.notifications.notifyUser(tx, userId, { orderId: order.id, category: 'ORDER_STATUS', title: 'Servicio retirado por horario vencido', body: 'La franja del pedido #' + order.number + ' terminó. Se retiró de tu bandeja; la sede coordinará la reprogramación.', data: { type: 'ORDER_ASSIGNMENT_EXPIRED', orderId: order.id, leg: kind } });
-          return this.loadOrder(order.id, tx);
-        });
-        if (updated) this.notifyOrderRealtimeStatus(updated, [userId]);
-      }
-    } finally { this.expiryRunning = false; }
-  }
   constructor(
     private readonly prisma: PrismaService,
     private readonly policies: PolicyService,
@@ -166,9 +80,8 @@ export class OrdersService {
     private readonly wallet: WalletService,
     private readonly notifications: NotificationsService,
     private readonly points: PointsService,
-    @Optional() private readonly trackingGateway?: TrackingGateway,
-    @Optional() private readonly orderEta?: OrderEtaService,
-    @Optional() private readonly directions?: MapboxDirectionsService,
+    private readonly loader: OrderLoader,
+    private readonly realtime: OrderRealtimeNotifier,
   ) {}
 
   // ------------------------------------------------------------------ Creación
@@ -512,7 +425,7 @@ export class OrdersService {
     const page = q.page ?? 1;
     const pageSize = Math.min(q.pageSize ?? 20, 100);
     const where: Prisma.OrderWhereInput = {
-      ...(q.status ? { status: this.parseStatus(q.status) } : {}),
+      ...(q.status ? { status: parseStatusFilter(q.status) } : {}),
       ...(await this.scopeFilter(user)),
     };
     const [total, rows] = await Promise.all([
@@ -541,9 +454,11 @@ export class OrdersService {
     const order = await this.loadOrder(id);
     this.assertCanView(user, order);
     // Lo pagado y el saldo: la app muestra cuánto falta pagar (p. ej. tras un ajuste de precio).
-    const paid = await this.paidAmount(this.prisma, id);
+    const [paid, policy] = await Promise.all([
+      this.paidAmount(this.prisma, id),
+      this.policies.requireActive(),
+    ]);
     const due = D.max(new D(order.total).sub(paid), 0);
-    const policy = await this.policies.requireActive();
     const expiredLegs = ['CANCELLED', 'COMPLETED', 'DELIVERED'].includes(order.status)
       ? [] : expiredScheduledLegs(order.legs, policy.timezone);
     return {
@@ -703,146 +618,6 @@ export class OrdersService {
     // La web (Entregas) ve enseguida que la entrega ya tiene horario y puede asignarse.
     await this.notifyStatusChangedById(id);
     return scheduled;
-  }
-
-  async driverCandidates(
-    user: AuthUser,
-    id: string,
-    requestedLeg?: 'INBOUND' | 'OUTBOUND',
-  ) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-
-    const legKind: 'INBOUND' | 'OUTBOUND' =
-      requestedLeg ??
-      ([
-        'READY_FOR_DELIVERY',
-        'DELIVERY_ASSIGNED',
-        'OUT_FOR_DELIVERY',
-        'ARRIVED_FOR_DELIVERY',
-      ].includes(order.status)
-        ? 'OUTBOUND'
-        : 'INBOUND');
-
-    const targetLeg = order.legs.find((l) => l.kind === legKind) ?? order.legs[0];
-    if (!targetLeg) {
-      throw new NotFoundException('El pedido no tiene un tramo logístico válido.');
-    }
-
-    const [policy, facility, drivers] = await Promise.all([
-      this.policies.requireActive().catch(() => null),
-      this.prisma.facility.findUnique({
-        where: { id: order.facilityId },
-        select: { id: true, zoneId: true, latitude: true, longitude: true },
-      }),
-      this.prisma.driver.findMany({
-        where:
-          user.role === 'SUPERVISOR'
-            ? { facilityId: user.facilityId ?? '00000000-0000-0000-0000-000000000000' }
-            : { facilityId: order.facilityId },
-        include: {
-          user: { select: { name: true, phone: true } },
-          zones: { select: { zoneId: true } },
-          legs: {
-            where: {
-              status: { notIn: ['COMPLETED', 'CANCELLED'] },
-            },
-            orderBy: [{ scheduledDate: 'asc' }, { id: 'asc' }],
-            select: {
-              latitude: true,
-              longitude: true,
-            },
-          },
-        },
-        orderBy: { createdAt: 'asc' },
-      }),
-    ]);
-
-    if (!facility) {
-      throw new NotFoundException('La sede del pedido no existe.');
-    }
-
-    const targetCoord = {
-      lat: Number(targetLeg.latitude),
-      lng: Number(targetLeg.longitude),
-    };
-    const facilityCoord = {
-      lat: Number(facility.latitude),
-      lng: Number(facility.longitude),
-    };
-
-    const result = evaluateDriverCandidates(
-      drivers.map((d) => {
-        const live = this.trackingGateway?.getLatestDriverLocation(d.id);
-        return {
-          driverId: d.id,
-          name: d.user.name,
-          phone: d.user.phone,
-          vehicle: d.vehicle,
-          plate: d.plate,
-          status: d.status,
-          facilityId: d.facilityId,
-          authorizedZoneIds: d.zones.map((z) => z.zoneId),
-          lat: live?.lat ?? (d.latitude !== null ? Number(d.latitude) : null),
-          lng: live?.lng ?? (d.longitude !== null ? Number(d.longitude) : null),
-          locationAtMs: live
-            ? live.timestamp
-            : d.locationAt
-              ? d.locationAt.getTime()
-              : null,
-          activeStops: d.legs.map((l) => ({
-            lat: Number(l.latitude),
-            lng: Number(l.longitude),
-          })),
-          activeLegsCount: d.legs.length,
-        };
-      }),
-      {
-        facilityId: order.facilityId,
-        zoneId: facility.zoneId,
-        target: targetCoord,
-        facilityCoord,
-        enforceDriverLimit: Boolean(policy?.enforceDriverLimit),
-        driverLimit: policy?.driverLimit ?? null,
-      },
-    );
-
-    // Refinar ETA/distancia real con Mapbox Directions (cacheado 5 min) para los top 3 con GPS fresco.
-    if (this.directions) {
-      const topFresh = result.candidates.filter((c) => c.gpsFresh).slice(0, 3);
-      await Promise.all(
-        topFresh.map(async (cand) => {
-          const row = drivers.find((d) => d.id === cand.driverId);
-          if (!row) return;
-          const live = this.trackingGateway?.getLatestDriverLocation(row.id);
-          const lat = live?.lat ?? (row.latitude !== null ? Number(row.latitude) : null);
-          const lng = live?.lng ?? (row.longitude !== null ? Number(row.longitude) : null);
-          if (lat === null || lng === null) return;
-          try {
-            const route = await this.directions!.getRouteWithGeometry(
-              { latitude: lat, longitude: lng },
-              { latitude: targetCoord.lat, longitude: targetCoord.lng },
-              { originBearing: live?.heading },
-            );
-            if (route) {
-              cand.distanceMeters = Math.round(route.distanceMeters);
-              cand.etaSeconds = Math.round(route.durationSeconds);
-            }
-          } catch {
-            // Conserva estimación Haversine si Mapbox falla.
-          }
-        }),
-      );
-    }
-
-    return {
-      orderId: order.id,
-      leg: legKind,
-      facilityId: order.facilityId,
-      zoneId: facility.zoneId,
-      candidates: result.candidates,
-      excluded: result.excluded,
-    };
   }
 
   async cancel(user: AuthUser, id: string, dto: CancelOrderDto) {
@@ -1959,14 +1734,6 @@ export class OrdersService {
     return promo;
   }
 
-  // Todos los estados del modelo, también los que no salen de una transición (INCIDENT,
-  // CANCELLED): la sede necesita listar los pedidos retenidos.
-  private parseStatus(s: string): OrderStatus {
-    if (!(Object.values($Enums.OrderStatus) as string[]).includes(s))
-      throw new BadRequestException('Estado desconocido.');
-    return s as OrderStatus;
-  }
-
   private async scopeFilter(user: AuthUser): Promise<Prisma.OrderWhereInput> {
     switch (user.role) {
       case 'ADMIN':
@@ -1981,12 +1748,7 @@ export class OrdersService {
   }
 
   private assertCanView(user: AuthUser, order: FullOrder) {
-    const ok =
-      user.role === 'ADMIN' ||
-      (user.role === 'SUPERVISOR' && user.facilityId === order.facilityId) ||
-      (user.role === 'CLIENT' && order.customer.userId === user.id) ||
-      (user.role === 'DRIVER' && order.legs.some((l) => l.driver?.userId === user.id));
-    if (!ok) throw new NotFoundException('El pedido no existe.');
+    assertCanView(user, order);
   }
 
   // El chofer solo mueve el pedido mientras el tramo vigente esté asignado a él.
@@ -2003,108 +1765,8 @@ export class OrdersService {
       );
   }
 
-  private async loadOrder(id: string, db: Pick<PrismaService, 'order'> | Tx = this.prisma) {
-    const order = await db.order.findUnique({ where: { id }, include: ORDER_INCLUDE });
-    if (!order) throw new NotFoundException('El pedido no existe.');
-    return order;
-  }
-
-  // ------------------------------------------------------------------ Seguimiento en vivo
-
-  // Vista táctica del pedido: tramo activo, dirección del cliente, sede y chofer con su
-  // última ubicación. Aplica la misma visibilidad que el detalle del pedido.
-  async tracking(user: AuthUser, id: string) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-    const activeLeg = trackingLegFor(order.status);
-    const leg = activeLeg ? order.legs.find((l) => l.kind === activeLeg) : undefined;
-    // Sin tramo activo se muestra la dirección de recogida del cliente.
-    const addressLeg = leg ?? order.legs.find((l) => l.kind === 'INBOUND')!;
-
-    const facility = await this.prisma.facility.findUniqueOrThrow({
-      where: { id: order.facilityId },
-      select: { id: true, name: true, address: true, latitude: true, longitude: true },
-    });
-    const driver = leg?.driverId
-      ? await this.prisma.driver.findUnique({
-          where: { id: leg.driverId },
-          include: { user: { select: { name: true, phone: true } } },
-        })
-      : null;
-
-    const live = driver ? this.trackingGateway?.getLatestDriverLocation(driver.id) : null;
-    const useLive = !!live && isLocationFresh(live.timestamp);
-    const driverLat = useLive
-      ? live.lat
-      : driver?.latitude === null || driver?.latitude === undefined
-        ? null
-        : Number(driver.latitude);
-    const driverLng = useLive
-      ? live.lng
-      : driver?.longitude === null || driver?.longitude === undefined
-        ? null
-        : Number(driver.longitude);
-    const driverLocationAt = useLive
-      ? new Date(live.timestamp).toISOString()
-      : driver?.locationAt
-        ? driver.locationAt.toISOString()
-        : null;
-
-    return {
-      orderId: order.id,
-      orderNumber: order.number,
-      status: order.status,
-      mode: order.mode,
-      activeLeg,
-      isLiveTrackingActive: isLiveCustomerTrackingStatus(order.status),
-      customerAddress: {
-        text: addressLeg.addressText,
-        latitude: Number(addressLeg.latitude),
-        longitude: Number(addressLeg.longitude),
-      },
-      facility: {
-        id: facility.id,
-        name: facility.name,
-        address: facility.address,
-        latitude: Number(facility.latitude),
-        longitude: Number(facility.longitude),
-      },
-      assignedDriver: driver
-        ? {
-            driverId: driver.id,
-            name: driver.user.name,
-            phone: driver.user.phone,
-            plate: driver.plate,
-            vehicle: driver.vehicle,
-            status: driver.status,
-            latitude: driverLat,
-            longitude: driverLng,
-            heading: useLive ? (live.heading ?? null) : null,
-            speed: useLive ? (live.speed ?? null) : null,
-            locationAt: driverLocationAt,
-          }
-        : null,
-    };
-  }
-
-  async route(user: AuthUser, id: string) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-    if (!this.orderEta) {
-      throw new BadRequestException('Servicio de rutas no disponible.');
-    }
-    this.orderEta.consumeUserBudget(user.id);
-    return this.orderEta.getRouteForOrder(id);
-  }
-
-  async eta(user: AuthUser, id: string) {
-    const order = await this.loadOrder(id);
-    this.assertCanView(user, order);
-    if (!this.orderEta) {
-      throw new BadRequestException('Servicio de ETA no disponible.');
-    }
-    this.orderEta.consumeUserBudget(user.id);
-    return this.orderEta.getEtaForOrder(id);
+  private loadOrder(id: string, db?: Pick<PrismaService, 'order'> | Tx) {
+    return this.loader.load(id, db);
   }
 
   async notifyStatusChangedById(orderId: string): Promise<void> {
@@ -2113,29 +1775,7 @@ export class OrdersService {
   }
 
   private notifyOrderRealtimeStatus(order: FullOrder, extraDriverUserIds: string[] = []): void {
-    const activeLeg = liveTrackingLegFor(order.status);
-    const driverUserIds = [
-      ...new Set([
-        ...order.legs
-          .map((l) => l.driver?.userId)
-          .filter((uid): uid is string => typeof uid === 'string'),
-        ...extraDriverUserIds,
-      ]),
-    ];
-
-    this.trackingGateway?.emitOrderStatusChanged({
-      orderId: order.id,
-      orderNumber: order.number,
-      facilityId: order.facilityId,
-      status: order.status,
-      activeLeg,
-      customerUserId: order.customer.userId,
-      driverUserIds,
-      updatedAt: new Date().toISOString(),
-    });
-    this.orderEta?.syncTrackingForStatus(order.id, order.status);
-    // Iniciar recorrido pone al chofer En servicio; al cerrar el tramo vuelve a Disponible.
-    void this.trackingGateway?.reconcileDriverStatusesForUsers(driverUserIds);
+    this.realtime.notifyOrderRealtimeStatus(order, extraDriverUserIds);
   }
 
   private view(order: FullOrder) {

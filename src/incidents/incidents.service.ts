@@ -141,6 +141,7 @@ export class IncidentsService {
       where.order = { facilityId: user.facilityId ?? '00000000-0000-0000-0000-000000000000' };
     } else if (user.role === 'CLIENT') {
       where.order = { customer: { userId: user.id } };
+      where.createdById = user.id;
     } else if (!isStaff(user) && !q.orderId) {
       where.createdById = user.id;
     }
@@ -204,10 +205,11 @@ export class IncidentsService {
 
     const incident = await this.prisma.incident.findUnique({
       where: { id: incidentId },
-      select: { id: true, orderId: true },
+      select: { id: true, orderId: true, createdById: true },
     });
     if (!incident) throw new NotFoundException('La incidencia no existe.');
     await this.orders.forUser(user, incident.orderId);
+    this.assertClientOwnsIncident(user, incident.createdById, 'La incidencia no existe.');
 
     const existingCount = await this.prisma.incidentPhoto.count({
       where: { incidentId },
@@ -242,11 +244,12 @@ export class IncidentsService {
       select: {
         data: true,
         mimeType: true,
-        incident: { select: { orderId: true } },
+        incident: { select: { orderId: true, createdById: true } },
       },
     });
     if (!photo) throw new NotFoundException('La foto no existe.');
     await this.orders.forUser(user, photo.incident.orderId);
+    this.assertClientOwnsIncident(user, photo.incident.createdById, 'La foto no existe.');
     return { data: Buffer.from(photo.data), mimeType: photo.mimeType };
   }
 
@@ -419,6 +422,11 @@ export class IncidentsService {
       ...result,
       order: await this.orders.viewFor(user, order.id),
     };
+  }
+
+  // El cliente solo opera las incidencias que él reportó; para el resto no se revela su existencia.
+  private assertClientOwnsIncident(user: AuthUser, createdById: string | null, message: string) {
+    if (user.role === 'CLIENT' && createdById !== user.id) throw new NotFoundException(message);
   }
 
   // Devuelve el pedido al estado en que estaba cuando se retuvo.

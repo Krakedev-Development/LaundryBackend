@@ -415,6 +415,18 @@ describe('flujo operativo y máquina de estados', () => {
     assert.ok(all.body.total > 1);
   });
 
+  it('el listado acepta uno o varios estados separados por coma', async () => {
+    const one = await t.http.get(`${api}/orders?status=PAYMENT_PENDING`).set(as(admin)).expect(200);
+    const many = await t.http
+      .get(`${api}/orders?status=PAYMENT_PENDING,INCIDENT`)
+      .set(as(admin))
+      .expect(200);
+    assert.ok(many.body.total >= one.body.total);
+    for (const o of many.body.data) assert.ok(['PAYMENT_PENDING', 'INCIDENT'].includes(o.status));
+    await t.http.get(`${api}/orders?status=NOPE`).set(as(admin)).expect(400);
+    await t.http.get(`${api}/orders?status=INCIDENT,NOPE`).set(as(admin)).expect(400);
+  });
+
   it('el pago es requisito para confirmar: no se fuerza por la API genérica', async () => {
     const res = await t.http
       .post(`${api}/orders/${orderId}/transitions`)

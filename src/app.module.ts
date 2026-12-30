@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
+import { JwtModule } from '@nestjs/jwt';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
 import { AuthModule } from './auth/auth.module';
@@ -28,6 +29,8 @@ import { UsersModule } from './users/users.module';
 import { DriversModule } from './drivers/drivers.module';
 import { TrackingModule } from './tracking/tracking.module';
 import { ReportsModule } from './reports/reports.module';
+import { MaintenanceModule } from './maintenance/maintenance.module';
+import { HealthModule } from './health/health.module';
 
 @Module({
   imports: [
@@ -54,6 +57,8 @@ import { ReportsModule } from './reports/reports.module';
         ];
       },
     }),
+    // Solo para que AppThrottlerGuard verifique la firma del token; el secreto se pasa al verificar.
+    JwtModule.register({}),
     PrismaModule,
     MailModule,
     PolicyModule,
@@ -75,6 +80,8 @@ import { ReportsModule } from './reports/reports.module';
     ChatModule,
     TrackingModule,
     ReportsModule,
+    MaintenanceModule,
+    HealthModule,
   ],
   providers: [
     // Orden: límite de tasa, autenticación, autorización por rol.

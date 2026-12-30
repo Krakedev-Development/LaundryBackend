@@ -15,7 +15,26 @@ import {
 export class EnvironmentVariables {
   @IsInt() @Min(1) PORT: number;
   @IsString() @IsNotEmpty() DATABASE_URL: string;
-  @IsString() @IsOptional() CORS_ORIGINS?: string;
+  // Obligatorio en producción: sin orígenes se rechazan todos los navegadores.
+  @ValidateIf((env: EnvironmentVariables) => env.NODE_ENV === 'production')
+  @IsString()
+  @IsNotEmpty()
+  CORS_ORIGINS?: string;
+  // 'false' (defecto), 'true', número de saltos o lista de IP/CIDR. Solo con un proxy confiable.
+  @IsOptional() @IsString() TRUST_PROXY?: string;
+
+  // Pool y tiempos de espera de PostgreSQL (milisegundos salvo DB_POOL_MAX).
+  @IsOptional() @IsInt() @Min(1) DB_POOL_MAX?: number;
+  @IsOptional() @IsInt() @Min(1) DB_CONNECTION_TIMEOUT_MS?: number;
+  @IsOptional() @IsInt() @Min(0) DB_IDLE_TIMEOUT_MS?: number;
+  @IsOptional() @IsInt() @Min(0) DB_STATEMENT_TIMEOUT_MS?: number;
+  @IsOptional() @IsInt() @Min(0) DB_IDLE_IN_TX_TIMEOUT_MS?: number;
+  @IsOptional() @IsInt() @Min(0) DB_LOCK_TIMEOUT_MS?: number;
+
+  // Notificaciones push (Expo).
+  @IsOptional() @IsString() EXPO_ACCESS_TOKEN?: string;
+  @IsOptional() @IsIn(['true', 'false']) PUSH_ENABLED?: string;
+  @IsOptional() @IsInt() @Min(1) EXPO_PUSH_TIMEOUT_MS?: number;
   // Límite de solicitudes por ventana y por cliente (sin valor por defecto).
   @IsInt() @Min(1) THROTTLE_LIMIT: number;
   @IsInt() @Min(1) THROTTLE_TTL_SECONDS: number;
@@ -55,6 +74,15 @@ export class EnvironmentVariables {
   @IsString()
   @IsNotEmpty()
   KYC_ENCRYPTION_KEY?: string;
+
+  // Retención de datos operativos (días salvo RETENTION_INTERVAL_MINUTES). Todo opcional.
+  @IsOptional() @IsIn(['true', 'false']) RETENTION_ENABLED?: string;
+  @IsOptional() @IsInt() @Min(1) RETENTION_INTERVAL_MINUTES?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_LOCATION_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_IDEMPOTENCY_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_TOKEN_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_RESET_DAYS?: number;
+  @IsOptional() @IsInt() @Min(1) RETENTION_NOTIFICATIONS_DAYS?: number;
 }
 
 export function validateEnv(raw: Record<string, unknown>): EnvironmentVariables {

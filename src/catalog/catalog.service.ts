@@ -503,15 +503,17 @@ export class CatalogService {
           ? `Nueva promoción: ${promo.name.trim()}`
           : `Nueva promoción: ${promo.code}`;
         const body = `Usa el código ${promo.code} para obtener ${discountLabel} de descuento.`;
-        for (const c of activeCustomers) {
-          await this.notifications.notify(tx, c.id, {
+        await this.notifications.notifyMany(
+          tx,
+          activeCustomers.map((c) => c.id),
+          {
             category: 'PROMO',
             title,
             body,
             data: { type: 'PROMO', promoCode: promo.code, promotionId: promo.id },
             channelId: 'promotions',
-          });
-        }
+          },
+        );
       }
       return this.serializePromotion(promo);
     });
